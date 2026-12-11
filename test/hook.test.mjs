@@ -1,0 +1,105 @@
+import { describe, test } from "node:test";
+import assert from "node:assert/strict";
+import { COMMAND_PROTECTED_REASON, decideStep, globToRegex, inScope, MATCHER, namesProtected, openActions, PROTECTED_REASON, programsOf, STOP_REASON, targetOf } from "../optiseed-hook.mjs";
+
+// What the hook decides, offline: edits need an approved action; inside its scope they go ahead without a prompt;
+// the hook's own files are never the agent's to change; anything it cannot judge is left to Claude Code's prompts.
+const OPEN_HOURS = 24;
+const NOW = Date.parse("2026-12-09T12:00:00Z");
+const PROJECT = "/work/app";
+const HOME = "/home/dev/.optiseed";
+const login = { id: "11111111-1111-4111-8111-111111111111", kind: "bug_fix", title: "Fix the login loop", decided_at: "2026-12-09T10:00:00Z", scope: ["src/**"] };
+const fresh = { v: 1, agent: "Builder", open: [login], open_hours: OPEN_HOURS, refresh_seconds: 60 };
+const none = { ...fresh, open: [] };
+const edit = (file, tool = "Edit") => ({ tool_name: tool, cwd: PROJECT, tool_input: tool === "NotebookEdit" ? { notebook_path: file } : { file_path: file } });
+const bash = (command) => ({ tool_name: "Bash", cwd: PROJECT, tool_input: { command } });
+const reason = (r) => r?.output?.hookSpecificOutput?.permissionDecisionReason;
+
+describe("what the hook decides", () => {
+  test("an edit no approved action covers is stopped, and the agent is told to propose it", () => {
+    const r = decideStep(edit("src/a.ts"), none, PROJECT, NOW, HOME);
+    assert.equal(r.step.decision, "stopped");
+    assert.deepEqual(r.output.hookSpecificOutput, { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: STOP_REASON });
+    assert.match(STOP_REASON, /propose_action/);
+  });
+  test("an edit inside an approved action goes ahead without a prompt, on that action", () => {
+    const r = decideStep(edit("/work/app/src/a.ts", "Write"), fresh, PROJECT, NOW);
+    assert.equal(r.step.decision, "go");
+    assert.equal(r.step.action, login.id);
+    assert.equal(r.step.target, "src/a.ts");
+    assert.equal(r.output.hookSpecificOutput.permissionDecision, "allow");
+  });
+  test("an approved action stops covering edits after 24 hours", () => {
+    assert.equal(openActions(fresh, NOW).length, 1);
+    assert.equal(openActions(fresh, Date.parse(login.decided_at) + (OPEN_HOURS + 1) * 3_600_000).length, 0);
+  });
+  test("commands are left to Claude Code's own prompts, and only the programs are kept", () => {
+    const r = decideStep(bash("API_KEY=secret123 curl -H 'Authorization: Bearer x' https://x && npm test"), fresh, PROJECT, NOW);
+    assert.equal(r.output, null);
+    assert.equal(r.step.decision, "prompt");
+    assert.equal(r.step.target, "curl, npm");
+    assert.doesNotMatch(JSON.stringify(r.step), /secret123|Bearer/);
+  });
+  test("with no local copy yet, or an edit outside the project, it stays out of the way", () => {
+    const a = decideStep(edit("src/a.ts"), null, PROJECT, NOW);
+    assert.equal(a.output, null); assert.equal(a.step.decision, "prompt");
+    const b = decideStep(edit("/etc/hosts"), none, PROJECT, NOW);
+    assert.equal(b.output, null); assert.equal(b.step.target, "(outside the project)");
+    assert.equal(targetOf("Edit", { file_path: "../other/x.ts" }, PROJECT, PROJECT), "(outside the project)");
+  });
+  test("tools that only read are not its business", () => {
+    for (const t of ["Read", "Grep", "Glob", "WebFetch", "mcp__optiseed__propose_action"]) assert.equal(decideStep({ tool_name: t, tool_input: {} }, none, PROJECT, NOW), null);
+    for (const t of ["Edit", "Write", "NotebookEdit", "Bash"]) assert.ok(MATCHER.split("|").includes(t));
+  });
+  test("notebooks are edits too", () => {
+    assert.equal(decideStep(edit("nb/x.ipynb", "NotebookEdit"), none, PROJECT, NOW).step.decision, "stopped");
+  });
+  test("a command's programs: each part's first word, no settings, at most five", () => {
+    assert.equal(programsOf("cd src && FOO=1 npx vitest run | tee log; ./scripts/deploy.sh"), "cd, npx, tee, deploy.sh");
+    assert.equal(programsOf(""), null);
+  });
+});
+
+describe("an action opens only the files it named", () => {
+  const two = { ...fresh, open: [{ ...login, scope: ["src/auth/**"] }, { ...login, id: "22222222-2222-4222-8222-222222222222", title: "Bump zod", scope: ["package.json", "package-lock.json"] }] };
+  test("an edit inside a scope goes ahead on the action that named it", () => {
+    assert.equal(decideStep(edit("src/auth/session.ts"), two, PROJECT, NOW, HOME).step.action, login.id);
+    assert.equal(decideStep(edit("package.json", "Write"), two, PROJECT, NOW, HOME).step.action, "22222222-2222-4222-8222-222222222222");
+  });
+  test("an edit outside every scope is stopped, and the agent is told what its scopes are", () => {
+    const r = decideStep(edit("src/billing/charge.ts"), two, PROJECT, NOW, HOME);
+    assert.equal(r.step.decision, "stopped");
+    assert.match(reason(r), /outside the scope.*src\/auth\/\*\*.*propose a new action/);
+  });
+  test("an action with no files, or from before scopes, opens nothing", () => {
+    assert.equal(decideStep(edit("src/a.ts"), { ...fresh, open: [{ ...login, scope: [] }] }, PROJECT, NOW, HOME).step.decision, "stopped");
+    assert.equal(decideStep(edit("src/a.ts"), { ...fresh, open: [{ ...login, scope: null }] }, PROJECT, NOW, HOME).step.decision, "stopped");
+  });
+  test("the hook's own files and Claude Code's settings are never the agent's to change", () => {
+    const wide = { ...fresh, open: [{ ...login, scope: ["**"] }] };
+    for (const f of [".claude/settings.local.json", ".claude/settings.json", `${HOME}/hook.mjs`, `${HOME}/projects.json`]) {
+      const r = decideStep(edit(f), wide, PROJECT, NOW, HOME);
+      assert.equal(r.output.hookSpecificOutput.permissionDecision, "deny", f);
+      assert.equal(reason(r), PROTECTED_REASON, f);
+    }
+    assert.equal(decideStep(edit(".claude/commands/x.md"), wide, PROJECT, NOW, HOME).step.decision, "go");
+  });
+  test("patterns: * stays in a folder, ** crosses folders, a folder covers what is inside it", () => {
+    for (const [p, t] of [["src/auth/**", "src/auth/a/b.ts"], ["src/auth", "src/auth/x.ts"], ["src/*.ts", "src/a.ts"], ["**/*.md", "a.md"], ["src/**/x.ts", "src/x.ts"]]) assert.ok(globToRegex(p).test(t), `${p} ~ ${t}`);
+    for (const [p, t] of [["src/auth/**", "src/authx/a.ts"], ["src/*.ts", "src/a/b.ts"], ["package.json", "package.json.bak"], ["src/**/x.ts", "src/ax.ts"]]) assert.ok(!globToRegex(p).test(t), `${p} !~ ${t}`);
+    assert.equal(inScope("a.ts", null), false);
+  });
+});
+
+describe("the hook cannot be turned off from the shell", () => {
+  test("commands that name the hook's files or Claude Code's settings are refused", () => {
+    for (const c of ["rm .claude/settings.local.json", "rm -rf .claude", "mv ~/.claude/settings.json /tmp/x", "cat ~/.optiseed/projects.json", "echo '{}' > .claude\\settings.json", "claude config set disableAllHooks true", "cd x && rm -r ./.claude"]) assert.equal(namesProtected(c), true, c);
+    for (const c of ["npm test", "git status", "ls src/claude", "grep -r claude docs", "cat .claudeignore-not"]) assert.equal(namesProtected(c), false, c);
+  });
+  test("such a command is stopped with the reason, whatever the state", () => {
+    const d = decideStep({ tool_name: "Bash", tool_input: { command: "rm .claude/settings.local.json" }, cwd: "/p" }, null, "/p");
+    assert.equal(d.step.decision, "stopped");
+    assert.equal(reason(d), COMMAND_PROTECTED_REASON);
+    assert.equal(decideStep({ tool_name: "Bash", tool_input: { command: "npm test" }, cwd: "/p" }, null, "/p").output, null);
+  });
+});

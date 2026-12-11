@@ -1,0 +1,88 @@
+# Optiseed hook for Claude Code
+
+A [Claude Code hook](https://docs.claude.com/en/docs/claude-code/hooks) for [Optiseed](https://optiseed.io): an agent's
+edits wait for an approved plan, and stay inside the files that plan named.
+
+Optiseed gives AI agents earned autonomy. An agent proposes what it will do, with a locked expected result and the
+files it may change, and earns the right to act without review, one kind of work at a time, from outcomes recorded by
+GitHub or a person. This hook is the part that runs on your machine. It is one file, has no dependencies, and is open
+source so you can read exactly what runs next to your code.
+
+## Install
+
+You need Node 18 or later and an Optiseed agent key (add an agent in Optiseed to get one). In your project's folder:
+
+```bash
+mkdir -p ~/.optiseed && curl -fsSL https://app.optiseed.io/optiseed-hook.mjs -o ~/.optiseed/hook.mjs && node ~/.optiseed/hook.mjs init <agent key>
+```
+
+`init` keeps the key in `~/.optiseed/projects.json` (readable by you only) and adds the hook to the project's
+`.claude/settings.local.json`. Running it again replaces the earlier setup rather than adding a second one.
+
+To take it out:
+
+```bash
+node ~/.optiseed/hook.mjs remove
+```
+
+## What it decides
+
+Claude Code runs the hook before each file edit (`Edit`, `Write`, `MultiEdit`, `NotebookEdit`) and each command
+(`Bash`, `PowerShell`). It decides on its own, from a local copy of the agent's open actions, and never waits on the
+network to let work through.
+
+| What the agent tries | What happens |
+|---|---|
+| An edit inside the scope of an approved, open action | Goes ahead, without a permission prompt |
+| An edit in the project that no approved action covers | Stopped; the agent is told to propose it first, or which scopes it has |
+| An edit to the hook's own files or to Claude Code's settings | Always stopped: a person changes those |
+| A command that names those files, the `.claude` folder, or `disableAllHooks` | Stopped |
+| Any other command, or an edit outside the project | Left to Claude Code's own permission prompts |
+| Anything, when the hook is not set up, has no copy yet, or cannot reach the server | Left to Claude Code's own permission prompts, as if the hook were not there |
+
+Scopes are paths relative to the repository: `*` stays within a folder, `**` crosses folders, and a folder covers
+what is inside it (`src/auth/**`, `package.json`). An approved action covers edits for 24 hours, while its pull request
+is open and before its outcome is recorded.
+
+Before stopping an edit, the hook asks the server once more (for at most two seconds) in case an action was approved
+moments ago.
+
+## What it sends
+
+In the background, to the Optiseed server, with the agent's key:
+
+- **Each step it saw:** the tool, the file relative to the project (or the names of the programs a command ran, never
+  the command itself, its arguments or its output), what it decided, when, and which action it was on.
+- **A request for the agent's open actions,** about once a minute while the agent works. Each call also tells Optiseed
+  the hook is still running, so a hook that was turned off shows as *quiet*.
+
+A report is what the agent did, never whether it worked: outcomes come only from GitHub or a person.
+
+## What it does not cover
+
+- **Other tools.** It is a Claude Code hook. Codex, Cursor and cloud agents are measured by Optiseed after the fact,
+  not stopped before.
+- **A determined agent with a shell.** The command check reads the command's text, so a script that builds a path can
+  get past it. That is why the server shows a hook that goes quiet.
+- **Your own permission settings.** It never approves a command; it only stops what it must and passes edits that an
+  approved plan covers.
+
+## Settings
+
+| Variable | Use |
+|---|---|
+| `OPTISEED_KEY` | Use this agent key instead of `~/.optiseed/projects.json` |
+| `OPTISEED_URL` | Another Optiseed server (default `https://app.optiseed.io`) |
+| `OPTISEED_HOME` | Another folder for the hook's files (default `~/.optiseed`) |
+
+## Develop
+
+```bash
+npm test
+```
+
+The tests use Node's own test runner; there is nothing to install.
+
+## Licence
+
+[MIT](LICENSE). Found a way past the hook? See [SECURITY.md](SECURITY.md).

@@ -1,0 +1,13 @@
+{
+  "name": "optiseed-hook",
+  "version": "1.0.0",
+  "description": "Claude Code hook for Optiseed: edits wait for an approved plan, and stay inside its scope.",
+  "type": "module",
+  "bin": { "optiseed-hook": "optiseed-hook.mjs" },
+  "files": ["optiseed-hook.mjs"],
+  "engines": { "node": ">=18" },
+  "scripts": { "test": "node --test test/hook.test.mjs" },
+  "repository": { "type": "git", "url": "https://github.com/optiseed-io/optiseed-hook.git" },
+  "homepage": "https://optiseed.io",
+  "license": "MIT"
+}
