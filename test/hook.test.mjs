@@ -1,6 +1,7 @@
 import { describe, test } from "node:test";
 import assert from "node:assert/strict";
-import { COMMAND_PROTECTED_REASON, COMMAND_STOP_REASON, decideStep, isReadOnly, globToRegex, inScope, MATCHER, namesProtected, openActions, PROTECTED_REASON, programsOf, STOP_REASON, targetOf } from "../optiseed-hook.mjs";
+import { homedir } from "node:os";
+import { COMMAND_PROTECTED_REASON, COMMAND_STOP_REASON, decideStep, isReadOnly, READ_PROTECTED_REASON, readsKeys, globToRegex, inScope, MATCHER, namesProtected, openActions, PROTECTED_REASON, programsOf, STOP_REASON, targetOf } from "../optiseed-hook.mjs";
 
 // What the hook decides, offline: edits need an approved action; inside its scope they go ahead without a prompt;
 // the hook's own files are never the agent's to change; anything it cannot judge is left to Claude Code's prompts.
@@ -131,5 +132,28 @@ describe("a command cannot change files before an action is approved", () => {
   test("once an action is approved, commands are left to Claude Code; with no copy yet the hook stays out of the way", () => {
     assert.equal(decideStep(bash("npm install"), fresh, PROJECT, NOW).output, null);
     assert.equal(decideStep(bash("npm install"), null, PROJECT, NOW).output, null);
+  });
+});
+
+describe("an agent cannot read the files that hold agent keys", () => {
+  const U = homedir();
+  const read = (tool, tool_input) => ({ tool_name: tool, cwd: PROJECT, tool_input });
+  test("reads and searches that reach ~/.optiseed or ~/.claude.json are stopped", () => {
+    for (const [t, i] of [["Read", { file_path: `${HOME}/projects.json` }], ["Read", { file_path: "~/.claude.json" }], ["Read", { file_path: `${U}/.claude.json` }],
+      ["Grep", { pattern: "osa_live_", path: U }], ["Grep", { pattern: "osa_live_", path: "/" }], ["Glob", { pattern: "*", path: HOME }], ["Glob", { pattern: ".optiseed/*", path: U }]]) {
+      const r = decideStep(read(t, i), fresh, PROJECT, NOW, HOME);
+      assert.equal(r.step.decision, "stopped", `${t} ${JSON.stringify(i)}`);
+      assert.equal(reason(r), READ_PROTECTED_REASON);
+    }
+  });
+  test("every other read is left alone and not reported, approved or not", () => {
+    for (const [t, i] of [["Read", { file_path: "src/a.ts" }], ["Grep", { pattern: "login", path: "src" }], ["Grep", { pattern: "login" }], ["Glob", { pattern: "**/*.ts" }], ["Glob", { pattern: "*", path: U }]]) {
+      assert.equal(decideStep(read(t, i), none, PROJECT, NOW, HOME), null, `${t} ${JSON.stringify(i)}`);
+      assert.equal(readsKeys(t, i, PROJECT, PROJECT, HOME), false);
+    }
+  });
+  test("a command or an edit that names ~/.claude.json is stopped too", () => {
+    assert.equal(decideStep(bash("cat ~/.claude.json"), fresh, PROJECT, NOW).output.hookSpecificOutput.permissionDecision, "deny");
+    assert.equal(decideStep(edit(`${U}/.claude.json`, "Write"), fresh, PROJECT, NOW).output.hookSpecificOutput.permissionDecision, "deny");
   });
 });

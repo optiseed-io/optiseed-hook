@@ -10,7 +10,9 @@
  *     it first (each action names the files or folders it may change).
  *   - An edit inside an approved action's scope goes ahead without a permission prompt.
  *   - An edit to the hook's own files or to Claude Code's settings is always stopped: a person changes those. So is a
- *     command that names them (or the .claude folder, or the setting that turns hooks off).
+ *     command that names them (or the .claude folder, or the setting that turns hooks off), and a read or search that
+ *     reaches the files holding agent keys (~/.optiseed and ~/.claude.json): with another agent's key an agent could
+ *     act under that agent's record. Every other read is left alone and not reported.
  *   - A command that could change files is stopped until an action is approved: before that, only plainly read-only
  *     commands (ls, cat, grep, git status, diff and log, running the tests, and the like) run. Claude Code's own
  *     approval, even in auto mode, is not Optiseed's.
@@ -35,9 +37,10 @@ import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 export const HOOK_VERSION = 1;
-export const MATCHER = "Edit|Write|MultiEdit|NotebookEdit|Bash|PowerShell";
+export const MATCHER = "Edit|Write|MultiEdit|NotebookEdit|Bash|PowerShell|Read|Glob|Grep";
 const EDIT_TOOLS = new Set(["Edit", "Write", "MultiEdit", "NotebookEdit"]);
 const COMMAND_TOOLS = new Set(["Bash", "PowerShell"]);
+const READ_TOOLS = new Set(["Read", "Glob", "Grep"]);
 const DEFAULT_SERVER = "https://app.optiseed.io";
 const HOME = process.env.OPTISEED_HOME || join(homedir(), ".optiseed");
 const SELF = fileURLToPath(import.meta.url);
@@ -99,7 +102,7 @@ export function isProtected(tool, input, cwd, projectDir, home = HOME) {
   if (typeof raw !== "string" || !raw) return false;
   const abs = resolve(cwd || projectDir, raw);
   const under = (dir) => abs === dir || abs.startsWith(dir.endsWith("/") ? dir : dir + "/");
-  return under(home) || [join(projectDir, ".claude", "settings.json"), join(projectDir, ".claude", "settings.local.json"), join(homedir(), ".claude", "settings.json")].includes(abs);
+  return under(home) || [join(projectDir, ".claude", "settings.json"), join(projectDir, ".claude", "settings.local.json"), join(homedir(), ".claude", "settings.json"), join(homedir(), ".claude.json")].includes(abs);
 }
 
 const decide = (decision, reason) => ({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: decision, permissionDecisionReason: reason } });
@@ -122,7 +125,7 @@ export const scopeReason = (target, open) => `Optiseed: ${target} is outside the
  */
 export function namesProtected(command) {
   const c = String(command ?? "").replace(/\\/g, "/");
-  return /\.optiseed/i.test(c) || /\.claude\/settings/i.test(c) || /(^|[\s'"=:/])\.claude\/?(?=$|[\s'";|&)<>])/i.test(c) || /disableAllHooks/i.test(c);
+  return /\.optiseed/i.test(c) || /\.claude\.json/i.test(c) || /\.claude\/settings/i.test(c) || /(^|[\s'"=:/])\.claude\/?(?=$|[\s'";|&)<>])/i.test(c) || /disableAllHooks/i.test(c);
 }
 export const COMMAND_PROTECTED_REASON = "Optiseed: this command touches the files that control the Optiseed hook or Claude Code's settings. Agents do not run it; ask a person.";
 
@@ -218,9 +221,32 @@ export const COMMAND_STOP_REASON = "Optiseed: this command could change files, a
   "only read-only commands run (ls, cat, grep, git status, diff and log, the tests). To change anything, propose it first with the optiseed MCP " +
   "tool propose_action; once get_action shows it approved, run the command again.";
 
+/**
+ * Whether a read or search reaches the files that hold agent keys: ~/.optiseed (the hook's keys) and ~/.claude.json
+ * (where `claude mcp add` keeps each project's key). Read names one file; Glob only lists names, so it is stopped only
+ * when it looks inside them; Grep reads contents, so it is also stopped when it searches a folder that holds them
+ * (the home folder, or above it).
+ */
+export function readsKeys(tool, input, cwd, projectDir, home = HOME, userHome = homedir()) {
+  const fields = [input?.file_path, input?.path, input?.pattern, input?.glob].filter((x) => typeof x === "string");
+  if (fields.some((f) => /\.optiseed|\.claude\.json/i.test(f.replace(/\\/g, "/")))) return true;
+  const expand = (p) => (p === "~" ? userHome : p.startsWith("~/") ? join(userHome, p.slice(2)) : p);
+  const keys = [home, join(userHome, ".claude.json")];
+  const inside = (a, k) => { const r = relative(k, a); return r === "" || (!r.startsWith("..") && !isAbsolute(r)); };
+  const raw = tool === "Read" ? input?.file_path : input?.path;
+  const abs = resolve(cwd || projectDir, expand(typeof raw === "string" && raw ? raw : "."));
+  if (keys.some((k) => inside(abs, k))) return true;
+  return tool === "Grep" && keys.some((k) => inside(k, abs));
+}
+export const READ_PROTECTED_REASON = "Optiseed: this reaches the files that hold agent keys (~/.optiseed, ~/.claude.json). Agents do not read them; ask a person.";
+
 export function decideStep(input, state, projectDir, now = Date.now(), home = HOME) {
   const tool = String(input?.tool_name ?? "");
   const edit = EDIT_TOOLS.has(tool), command = COMMAND_TOOLS.has(tool);
+  if (READ_TOOLS.has(tool)) {
+    if (!readsKeys(tool, input?.tool_input, input?.cwd, projectDir, home)) return null;
+    return { step: { tool, target: OUTSIDE, decision: "stopped", at: new Date(now).toISOString(), action: null }, output: decide("deny", READ_PROTECTED_REASON) };
+  }
   if (!edit && !command) return null;
   const open = openActions(state, now);
   const at = new Date(now).toISOString();
