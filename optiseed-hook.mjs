@@ -26,14 +26,17 @@
  *
  * Set up, once, in the project's folder:
  *   mkdir -p ~/.optiseed && curl -fsSL https://app.optiseed.io/optiseed-hook.mjs -o ~/.optiseed/hook.mjs && node ~/.optiseed/hook.mjs init <agent key>
- * That keeps the key in ~/.optiseed/projects.json (readable by you only) and adds the hook to the project's
- * .claude/settings.local.json. To take it out: node ~/.optiseed/hook.mjs remove
+ * That keeps the key in ~/.optiseed/projects.json (readable by you only), adds the hook to the project's
+ * .claude/settings.local.json, and connects Optiseed's MCP tools for the project with `claude mcp` (the key is passed
+ * on stdin, never on the command line). To take both out: node ~/.optiseed/hook.mjs remove
+ * To upgrade, in a folder already set up (the key is not needed again):
+ *   curl -fsSL https://app.optiseed.io/optiseed-hook.mjs -o ~/.optiseed/hook.mjs && node ~/.optiseed/hook.mjs init
  */
 import { appendFileSync, chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { createHash } from "node:crypto";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 export const HOOK_VERSION = 1;
@@ -378,9 +381,28 @@ function nodePath() {
   return process.execPath;
 }
 
-async function init(key, server = DEFAULT_SERVER) {
-  if (!key || !key.startsWith("osa_live_")) { console.error("Give the agent's key: node ~/.optiseed/hook.mjs init osa_live_…"); process.exit(1); }
+/** The MCP server entry for this agent: Optiseed's tools over HTTP, with the agent's key as a bearer token. */
+export const mcpEntry = (key, server = DEFAULT_SERVER) => ({ type: "http", url: `${server.replace(/\/+$/, "")}/api/mcp`, headers: { Authorization: `Bearer ${key}` } });
+
+/**
+ * Connect Optiseed's MCP tools for this project, replacing any earlier "optiseed" entry (an old or revoked key would
+ * leave the agent unable to propose). Uses Claude Code's own command, in local scope, with the key on stdin. Returns
+ * whether it worked; when `claude` is not installed, or refuses, the person adds the server by hand.
+ */
+export function connectMcp(key, server, projectDir, bin = "claude") {
+  const run = (args, input) => spawnSync(bin, args, { cwd: projectDir, input, encoding: "utf8", stdio: ["pipe", "pipe", "pipe"], timeout: 30_000 });
+  const rm = run(["mcp", "remove", "-s", "local", "optiseed"]);
+  if (rm.error) return false;
+  const add = run(["mcp", "add-json", "-s", "local", "optiseed", "-"], JSON.stringify(mcpEntry(key, server)));
+  return !add.error && add.status === 0;
+}
+
+async function init(given, server) {
   const projectDir = resolve(process.cwd());
+  const saved = (readJson(projectsFile()) || {})[projectDir];
+  const key = given || saved?.key;                 // no key: upgrade this folder with the key it was set up with
+  server ||= given ? DEFAULT_SERVER : saved?.server || DEFAULT_SERVER;
+  if (!key || !key.startsWith("osa_live_")) { console.error("Give the agent's key: node ~/.optiseed/hook.mjs init osa_live_…"); process.exit(1); }
   mkdirSync(HOME, { recursive: true, mode: 0o700 });
   const installed = join(HOME, "hook.mjs");
   if (resolve(SELF) !== installed) copyFileSync(SELF, installed);
@@ -400,7 +422,10 @@ async function init(key, server = DEFAULT_SERVER) {
   settings.hooks.PreToolUse.push({ matcher: MATCHER, hooks: [{ type: "command", command: `"${nodePath()}" "${installed}"`, timeout: 5 }] });
   mkdirSync(dirname(settingsPath), { recursive: true });
   writeFileSync(settingsPath, JSON.stringify(settings, null, 2) + "\n");
+  const mcp = connectMcp(key, server, projectDir);
   console.log(`Connected as ${state.agent}. The hook is on for ${projectDir} (in .claude/settings.local.json).`);
+  console.log(mcp ? "Optiseed's MCP tools are connected for this folder." :
+    `Optiseed's MCP tools were not connected: Claude Code's \`claude\` command was not found, or refused. Add an MCP server over HTTP at ${mcpEntry("", server).url} with the header Authorization: Bearer <this agent's key>.`);
   console.log("Start a new Claude Code session here for it to take effect. Edits now need an approved Optiseed action.");
 }
 
@@ -418,7 +443,9 @@ function remove() {
     if (!Object.keys(settings.hooks).length) delete settings.hooks;
     writeFileSync(settingsPath, JSON.stringify(settings, null, 2) + "\n");
   }
+  const mcp = spawnSync("claude", ["mcp", "remove", "-s", "local", "optiseed"], { cwd: projectDir, stdio: "ignore", timeout: 30_000 });
   console.log(had ? `The hook is off for ${projectDir}.` : `The hook was not set up for ${projectDir}.`);
+  if (!mcp.error && mcp.status === 0) console.log("Optiseed's MCP tools are disconnected for this folder.");
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === resolve(SELF)) {

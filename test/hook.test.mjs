@@ -1,7 +1,9 @@
 import { describe, test } from "node:test";
 import assert from "node:assert/strict";
-import { homedir } from "node:os";
-import { COMMAND_PROTECTED_REASON, COMMAND_STOP_REASON, decideStep, isReadOnly, READ_PROTECTED_REASON, readsKeys, globToRegex, inScope, MATCHER, namesProtected, openActions, PROTECTED_REASON, programsOf, STOP_REASON, targetOf } from "../optiseed-hook.mjs";
+import { homedir, tmpdir } from "node:os";
+import { chmodSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { connectMcp, mcpEntry, COMMAND_PROTECTED_REASON, COMMAND_STOP_REASON, decideStep, isReadOnly, READ_PROTECTED_REASON, readsKeys, globToRegex, inScope, MATCHER, namesProtected, openActions, PROTECTED_REASON, programsOf, STOP_REASON, targetOf } from "../optiseed-hook.mjs";
 
 // What the hook decides, offline: edits need an approved action; inside its scope they go ahead without a prompt;
 // the hook's own files are never the agent's to change; anything it cannot judge is left to Claude Code's prompts.
@@ -155,5 +157,25 @@ describe("an agent cannot read the files that hold agent keys", () => {
   test("a command or an edit that names ~/.claude.json is stopped too", () => {
     assert.equal(decideStep(bash("cat ~/.claude.json"), fresh, PROJECT, NOW).output.hookSpecificOutput.permissionDecision, "deny");
     assert.equal(decideStep(edit(`${U}/.claude.json`, "Write"), fresh, PROJECT, NOW).output.hookSpecificOutput.permissionDecision, "deny");
+  });
+});
+
+describe("set up connects Optiseed's MCP tools too", () => {
+  test("the entry is Optiseed's MCP over HTTP with the agent's key", () => {
+    assert.deepEqual(mcpEntry("osa_live_x", "https://app.optiseed.io/"), { type: "http", url: "https://app.optiseed.io/api/mcp", headers: { Authorization: "Bearer osa_live_x" } });
+  });
+  test("it replaces any earlier entry, in local scope, with the key on stdin and never on the command line", () => {
+    const dir = mkdtempSync(join(tmpdir(), "optiseed-mcp-"));
+    const log = join(dir, "log"), bin = join(dir, "claude");
+    writeFileSync(bin, `#!/bin/sh\necho "ARGS $*" >> "${log}"\n[ "$3" = "add-json" ] || [ "$2" = "add-json" ] && { echo "IN $(cat)" >> "${log}"; }\nexit 0\n`);
+    chmodSync(bin, 0o755);
+    assert.equal(connectMcp("osa_live_secret", "https://app.optiseed.io", dir, bin), true);
+    const lines = readFileSync(log, "utf8").trim().split("\n");
+    assert.deepEqual(lines.slice(0, 2), ["ARGS mcp remove -s local optiseed", "ARGS mcp add-json -s local optiseed -"]);
+    assert.ok(!lines.filter((l) => l.startsWith("ARGS")).some((l) => l.includes("osa_live_secret")));
+    assert.deepEqual(JSON.parse(lines[2].slice(3)), mcpEntry("osa_live_secret", "https://app.optiseed.io"));
+  });
+  test("without Claude Code's command it says so instead of failing", () => {
+    assert.equal(connectMcp("osa_live_x", "https://app.optiseed.io", tmpdir(), "/nonexistent/claude"), false);
   });
 });
