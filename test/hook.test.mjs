@@ -1,6 +1,6 @@
 import { describe, test } from "node:test";
 import assert from "node:assert/strict";
-import { COMMAND_PROTECTED_REASON, decideStep, globToRegex, inScope, MATCHER, namesProtected, openActions, PROTECTED_REASON, programsOf, STOP_REASON, targetOf } from "../optiseed-hook.mjs";
+import { COMMAND_PROTECTED_REASON, COMMAND_STOP_REASON, decideStep, isReadOnly, globToRegex, inScope, MATCHER, namesProtected, openActions, PROTECTED_REASON, programsOf, STOP_REASON, targetOf } from "../optiseed-hook.mjs";
 
 // What the hook decides, offline: edits need an approved action; inside its scope they go ahead without a prompt;
 // the hook's own files are never the agent's to change; anything it cannot judge is left to Claude Code's prompts.
@@ -101,5 +101,35 @@ describe("the hook cannot be turned off from the shell", () => {
     assert.equal(d.step.decision, "stopped");
     assert.equal(reason(d), COMMAND_PROTECTED_REASON);
     assert.equal(decideStep({ tool_name: "Bash", tool_input: { command: "npm test" }, cwd: "/p" }, null, "/p").output, null);
+  });
+});
+
+describe("a command cannot change files before an action is approved", () => {
+  const reads = ["ls -la", "cat notes.md", 'grep -rn "a > b" src', "git status", "git diff HEAD~1", "git log --oneline | head -5",
+    "npm test", "npx vitest run", "npx tsc --noEmit", "cd src && ls", 'find . -name "*.ts"', "sed -n 1,20p a.ts", "echo hi 2>/dev/null", "CI=1 npm test"];
+  const writes = ["printf goodbye > notes.md", "echo x >> a", "rm a", "mv a b", "sed -i s/a/b/ f", "find . -delete", "npm install",
+    "git commit -m x", "git checkout -- .", "tee a", "cat <<EOF", "ls $(rm x)", "ls `rm x`", "./cat a", 'python3 -c "open(1)"',
+    "git -c core.pager=sh log", "npx vitest -u", "sort -o out in", "git branch new", "xargs rm", 'sed -n "1w out" f', "node script.js",
+    "PAGER=x git log", "npx eslint --fix .", "cat 'unclosed"];
+  test("plainly read-only commands are told apart from everything else", () => {
+    for (const c of reads) assert.equal(isReadOnly(c), true, c);
+    for (const c of writes) assert.equal(isReadOnly(c), false, c);
+  });
+  test("with no approved action, a command that could write is stopped and the agent is told to propose", () => {
+    const r = decideStep(bash("printf 'goodbye\\n' > notes.md"), none, PROJECT, NOW);
+    assert.equal(r.step.decision, "stopped");
+    assert.equal(r.step.target, "printf");
+    assert.equal(r.output.hookSpecificOutput.permissionDecision, "deny");
+    assert.equal(reason(r), COMMAND_STOP_REASON);
+    assert.match(COMMAND_STOP_REASON, /propose_action/);
+  });
+  test("with no approved action, read-only commands are left to Claude Code", () => {
+    const r = decideStep(bash("git diff && npm test"), none, PROJECT, NOW);
+    assert.equal(r.output, null);
+    assert.equal(r.step.decision, "prompt");
+  });
+  test("once an action is approved, commands are left to Claude Code; with no copy yet the hook stays out of the way", () => {
+    assert.equal(decideStep(bash("npm install"), fresh, PROJECT, NOW).output, null);
+    assert.equal(decideStep(bash("npm install"), null, PROJECT, NOW).output, null);
   });
 });

@@ -11,7 +11,11 @@
  *   - An edit inside an approved action's scope goes ahead without a permission prompt.
  *   - An edit to the hook's own files or to Claude Code's settings is always stopped: a person changes those. So is a
  *     command that names them (or the .claude folder, or the setting that turns hooks off).
- *   - Other commands, and edits outside the project, are left to Claude Code's own permission prompts.
+ *   - A command that could change files is stopped until an action is approved: before that, only plainly read-only
+ *     commands (ls, cat, grep, git status, diff and log, running the tests, and the like) run. Claude Code's own
+ *     approval, even in auto mode, is not Optiseed's.
+ *   - Once an action is approved, commands, and edits outside the project, are left to Claude Code's own permission
+ *     prompts; what a command changed is checked against the scope when the work reaches GitHub.
  *   - If anything is missing (not set up, no copy yet, the server unreachable), it stays out of the way: Claude Code's
  *     own prompts apply as if it were not there.
  *
@@ -122,6 +126,98 @@ export function namesProtected(command) {
 }
 export const COMMAND_PROTECTED_REASON = "Optiseed: this command touches the files that control the Optiseed hook or Claude Code's settings. Agents do not run it; ask a person.";
 
+/**
+ * Whether a shell command plainly only reads: every program it runs is on a short list of readers (ls, cat, grep,
+ * git status, diff and log, the test runners, and the like), nothing is written by a redirect, and nothing runs another
+ * command inside it. Anything it cannot be sure of counts as a change: it errs towards stopping, never towards letting
+ * a write through. Before an action is approved, only these commands run.
+ */
+const READERS = new Set(["ls", "cat", "head", "tail", "wc", "grep", "egrep", "fgrep", "rg", "find", "pwd", "echo", "printf",
+  "which", "type", "file", "stat", "du", "df", "tree", "diff", "cmp", "sort", "uniq", "cut", "tr", "jq", "date", "whoami",
+  "uname", "cd", "true", "false", "test", "[", "basename", "dirname", "realpath", "nl", "column", "sha256sum", "shasum",
+  "md5", "md5sum", "sed", "git", "npm", "pnpm", "yarn", "bun", "npx", "pytest", "python", "python3", "go", "cargo", "node",
+  "get-childitem", "get-content", "select-string", "get-location"]);
+const SAFE_ENV = new Set(["CI", "NODE_ENV", "FORCE_COLOR", "NO_COLOR", "TZ", "LANG", "LC_ALL"]);
+const GIT_READS = new Set(["status", "diff", "log", "show", "rev-parse", "ls-files", "ls-tree", "blame", "describe",
+  "shortlog", "grep", "cat-file", "branch", "remote", "stash", "config", "tag"]);
+const WRITE_FLAGS = /(^|\s)(-u|--update\S*|--fix\S*|--write|--output\S*|-o)(?=\s|$)/;
+
+/** The command with what is inside quotes emptied out, or null when its quotes do not close. */
+function unquote(command) {
+  let out = "", q = null;
+  for (let i = 0; i < command.length; i++) {
+    const ch = command[i];
+    if (q) { if (ch === "\\" && q === '"') i++; else if (ch === q) { q = null; out += ch; } continue; }
+    if (ch === "\\") { out += "x"; i++; continue; }
+    if (ch === "'" || ch === '"') q = ch;
+    out += ch;
+  }
+  return q ? null : out;
+}
+
+function readsOnly(words, raw) {
+  const [name, ...args] = words;
+  const rest = args.join(" ");
+  if (!READERS.has(name.toLowerCase())) return false;
+  switch (name.toLowerCase()) {
+    case "find": return !/(^|\s)-(delete|exec|execdir|ok|okdir|fprint|fprint0|fprintf|fls)(\s|$)/.test(rest);
+    case "sort": case "tree": return !/(^|\s)-o/.test(rest);
+    case "sed": return !/(^|\s)(-[a-zA-Z]*i|--in-place)/.test(rest) && !/[\s;'"}0-9$/]([wWe])(\s|$|['";}])/.test(raw);
+    case "git": {
+      let i = 0;
+      while (i < args.length && args[i].startsWith("-")) { if (args[i] === "-c") return false; i += args[i] === "-C" ? 2 : 1; }
+      const sub = args[i], more = args.slice(i + 1);
+      if (!GIT_READS.has(sub) || /--output|--ext-diff|--exec/.test(rest)) return false;
+      if (sub === "branch") return more.every((a) => ["-a", "-r", "-v", "-vv", "--list", "--all", "--remotes", "--show-current"].includes(a));
+      if (sub === "tag") return more.every((a) => ["-l", "--list"].includes(a));
+      if (sub === "remote") return more.every((a) => a === "-v");
+      if (sub === "stash") return ["list", "show"].includes(more[0]);
+      if (sub === "config") return ["--get", "--list", "-l", "--get-all"].includes(more[0]);
+      return true;
+    }
+    case "npm": case "pnpm": case "yarn": case "bun": {
+      const ok = args[0] === "test" || args[0] === "t" || (args[0] === "run" && /^test(:[\w-]+)?$/.test(args[1] ?? ""));
+      return ok && !WRITE_FLAGS.test(rest);
+    }
+    case "npx": {
+      const tool = args[0], tail = args.slice(1).join(" ");
+      if (WRITE_FLAGS.test(tail)) return false;
+      if (tool === "vitest" || tool === "jest" || tool === "mocha") return true;
+      if (tool === "tsc") return /(^|\s)--noEmit(\s|$)/.test(tail);
+      if (tool === "eslint") return true;
+      if (tool === "playwright") return args[1] === "test";
+      return false;
+    }
+    case "python": case "python3": return args[0] === "-m" && args[1] === "pytest" && !WRITE_FLAGS.test(rest);
+    case "go": return ["test", "vet"].includes(args[0]);
+    case "cargo": return ["test", "check"].includes(args[0]);
+    case "node": return args[0] === "--test";
+    case "pytest": return !WRITE_FLAGS.test(rest);
+    default: return true;
+  }
+}
+
+export function isReadOnly(command) {
+  const raw = String(command ?? "");
+  if (!raw.trim() || /`|\$\(/.test(raw)) return false;               // a command inside the command
+  let c = unquote(raw);
+  if (c === null) return false;
+  c = c.replace(/&>\s*\/dev\/null|\d?>>?\s*\/dev\/null|\d?>&\d/g, " ");    // throwing output away writes nothing
+  if (/>|<<|<\(/.test(c)) return false;                                  // a redirect writes a file
+  const parts = c.split(/&&|\|\||[;|&\n]/).map((x) => x.trim()).filter(Boolean);
+  if (!parts.length) return false;
+  return parts.every((part) => {
+    const words = part.replace(/^[({!\s]+|[)}\s]+$/g, "").split(/\s+/).filter(Boolean);
+    while (words.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[0])) { if (!SAFE_ENV.has(words[0].split("=")[0])) return false; words.shift(); }
+    if (!words.length) return false;
+    if (words[0].includes("/") || /['"]/.test(words[0])) return false;   // a program by path, or a quoted name
+    return readsOnly(words, raw);
+  });
+}
+export const COMMAND_STOP_REASON = "Optiseed: this command could change files, and no approved action covers it. Before an action is approved, " +
+  "only read-only commands run (ls, cat, grep, git status, diff and log, the tests). To change anything, propose it first with the optiseed MCP " +
+  "tool propose_action; once get_action shows it approved, run the command again.";
+
 export function decideStep(input, state, projectDir, now = Date.now(), home = HOME) {
   const tool = String(input?.tool_name ?? "");
   const edit = EDIT_TOOLS.has(tool), command = COMMAND_TOOLS.has(tool);
@@ -129,7 +225,11 @@ export function decideStep(input, state, projectDir, now = Date.now(), home = HO
   const open = openActions(state, now);
   const at = new Date(now).toISOString();
   if (command && namesProtected(input?.tool_input?.command)) return { step: { tool, target: programsOf(input?.tool_input?.command), decision: "stopped", at, action: null }, output: decide("deny", COMMAND_PROTECTED_REASON) };
-  if (command) return { step: { tool, target: programsOf(input?.tool_input?.command), decision: "prompt", at, action: open[0]?.id ?? null }, output: null };
+  if (command) {
+    const programs = programsOf(input?.tool_input?.command);
+    if (!state || open.length || isReadOnly(input?.tool_input?.command)) return { step: { tool, target: programs, decision: "prompt", at, action: open[0]?.id ?? null }, output: null };
+    return { step: { tool, target: programs, decision: "stopped", at, action: null }, output: decide("deny", COMMAND_STOP_REASON) };
+  }
   const target = targetOf(tool, input?.tool_input, input?.cwd, projectDir);
   if (isProtected(tool, input?.tool_input, input?.cwd, projectDir, home)) return { step: { tool, target, decision: "stopped", at, action: null }, output: decide("deny", PROTECTED_REASON) };
   if (!state || target === OUTSIDE) return { step: { tool, target, decision: "prompt", at, action: null }, output: null };
@@ -229,7 +329,10 @@ async function preToolUse() {
   // Before stopping an edit, look once more: the agent may have just been approved. Only this path waits, briefly.
   const tool = String(input.tool_name ?? "");
   const target = EDIT_TOOLS.has(tool) ? targetOf(tool, input.tool_input, input.cwd, projectDir) : null;
-  if (target && target !== OUTSIDE && !isProtected(tool, input.tool_input, input.cwd, projectDir) && !openActions(state).some((o) => inScope(target, o.scope))) {
+  const command = COMMAND_TOOLS.has(tool) ? input.tool_input?.command : null;
+  const wouldStopEdit = target && target !== OUTSIDE && !isProtected(tool, input.tool_input, input.cwd, projectDir) && !openActions(state).some((o) => inScope(target, o.scope));
+  const wouldStopCommand = command != null && state && !namesProtected(command) && !openActions(state).length && !isReadOnly(command);
+  if (wouldStopEdit || wouldStopCommand) {
     state = await fetchState(setup, 2000).catch(() => state);
   }
   const r = decideStep(input, state, projectDir);
