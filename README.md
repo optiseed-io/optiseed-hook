@@ -16,10 +16,18 @@ You need Node 18 or later and an Optiseed agent key (add an agent in Optiseed to
 mkdir -p ~/.optiseed && curl -fsSL https://app.optiseed.io/optiseed-hook.mjs -o ~/.optiseed/hook.mjs && node ~/.optiseed/hook.mjs init <agent key>
 ```
 
-`init` keeps the key in `~/.optiseed/projects.json` (readable by you only) and adds the hook to the project's
-`.claude/settings.local.json`. Running it again replaces the earlier setup rather than adding a second one.
+`init` keeps the key in `~/.optiseed/projects.json` (readable by you only), adds the hook to the project's
+`.claude/settings.local.json`, and connects Optiseed's MCP tools for the project with `claude mcp add-json` (the key
+goes on stdin, never on the command line). Run it in your own terminal, not inside a Claude Code session, which refuses
+that last step. Running it again replaces the earlier setup rather than adding a second one.
 
-To take it out:
+To upgrade, in a folder already set up (the key is not needed again):
+
+```bash
+curl -fsSL https://app.optiseed.io/optiseed-hook.mjs -o ~/.optiseed/hook.mjs && node ~/.optiseed/hook.mjs init
+```
+
+To take both out:
 
 ```bash
 node ~/.optiseed/hook.mjs remove
@@ -27,8 +35,8 @@ node ~/.optiseed/hook.mjs remove
 
 ## What it decides
 
-Claude Code runs the hook before each file edit (`Edit`, `Write`, `MultiEdit`, `NotebookEdit`) and each command
-(`Bash`, `PowerShell`). It decides on its own, from a local copy of the agent's open actions, and never waits on the
+Claude Code runs the hook before each file edit (`Edit`, `Write`, `MultiEdit`, `NotebookEdit`), each command
+(`Bash`, `PowerShell`) and each read or search (`Read`, `Glob`, `Grep`). It decides on its own, from a local copy of the agent's open actions, and never waits on the
 network to let work through.
 
 | What the agent tries | What happens |
@@ -37,7 +45,9 @@ network to let work through.
 | An edit in the project that no approved action covers | Stopped; the agent is told to propose it first, or which scopes it has |
 | An edit to the hook's own files or to Claude Code's settings | Always stopped: a person changes those |
 | A command that names those files, the `.claude` folder, or `disableAllHooks` | Stopped |
-| Any other command, or an edit outside the project | Left to Claude Code's own permission prompts |
+| A read or search that reaches the files holding agent keys (`~/.optiseed`, `~/.claude.json`) | Stopped: with another agent's key, an agent could act under that agent's record |
+| A command that could change files, while no action is approved | Stopped. Before approval only plainly read-only commands run: `ls`, `cat`, `grep`, `git status`, `diff` and `log`, the test runners, and the like, with no redirect and no command inside a command. Claude Code's own approval, auto mode included, is not Optiseed's |
+| Any other command once an action is approved, an edit outside the project, or any other read | Left to Claude Code's own permission prompts; reads are not reported |
 | Anything, when the hook is not set up, has no copy yet, or cannot reach the server | Left to Claude Code's own permission prompts, as if the hook were not there |
 
 Scopes are paths relative to the repository: `*` stays within a folder, `**` crosses folders, and a folder covers
@@ -62,8 +72,10 @@ A report is what the agent did, never whether it worked: outcomes come only from
 
 - **Other tools.** It is a Claude Code hook. Codex, Cursor and cloud agents are measured by Optiseed after the fact,
   not stopped before.
-- **A determined agent with a shell.** The command check reads the command's text, so a script that builds a path can
-  get past it. That is why the server shows a hook that goes quiet.
+- **A determined agent with a shell.** The command checks read the command's text, so a script that builds a path can
+  get past the protected-files check, and once an action is approved a command is not checked against its scope.
+  Optiseed shows a hook that goes quiet; checking what a pull request changed against its action's scope, on GitHub,
+  is planned.
 - **Your own permission settings.** It never approves a command; it only stops what it must and passes edits that an
   approved plan covers.
 
