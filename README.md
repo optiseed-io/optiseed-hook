@@ -46,8 +46,9 @@ network to let work through.
 | An edit to the hook's own files or to Claude Code's settings | Always stopped: a person changes those |
 | A command that names those files, the `.claude` folder, or `disableAllHooks` | Stopped |
 | A read or search that reaches the files holding agent keys (`~/.optiseed`, `~/.claude.json`) | Stopped: with another agent's key, an agent could act under that agent's record |
-| A command that could change files, while no action is approved | Stopped. Before approval only plainly read-only commands run: `ls`, `cat`, `grep`, `git status`, `diff` and `log`, the test runners, and the like, with no redirect and no command inside a command. Claude Code's own approval, auto mode included, is not Optiseed's |
-| Any other command once an action is approved, an edit outside the project, or any other read | Left to Claude Code's own permission prompts; reads are not reported |
+| A command that could change files, while no action is approved | Stopped. Before approval only plainly read-only commands run: `ls`, `cat`, `grep`, `git status`, `diff` and `log`, the test runners, and the like, with no redirect and no command inside a command. Test runners and `git` run only on the project: pointed at a file outside it, or after a `cd` out of it, they are stopped too. Claude Code's own approval, auto mode included, is not Optiseed's |
+| An edit outside the project, while no action is approved | Stopped (a file such as `~/.gitconfig` or `~/.npmrc` can make a read-only command run a program), except in the system's temporary folder and Claude Code's own notes (`~/.claude/projects`, `~/.claude/plans`) |
+| Any other command once an action is approved, an edit outside the project once one is, or any other read | Left to Claude Code's own permission prompts; reads are not reported |
 | Anything, when the hook is not set up, has no copy yet, or cannot reach the server | Left to Claude Code's own permission prompts, as if the hook were not there |
 
 Scopes are paths relative to the repository: `*` stays within a folder, `**` crosses folders, and a folder covers
@@ -84,7 +85,7 @@ A report is what the agent did, never whether it worked: outcomes come only from
 | Variable | Use |
 |---|---|
 | `OPTISEED_KEY` | Use this agent key instead of `~/.optiseed/projects.json` |
-| `OPTISEED_URL` | Another Optiseed server (default `https://app.optiseed.io`) |
+| `OPTISEED_URL` | Another Optiseed server (default `https://app.optiseed.io`). It must be `https`, or `http` on `localhost`: the key is never sent in the clear |
 | `OPTISEED_HOME` | Another folder for the hook's files (default `~/.optiseed`) |
 
 ## Develop

@@ -14,8 +14,12 @@
  *     reaches the files holding agent keys (~/.optiseed and ~/.claude.json): with another agent's key an agent could
  *     act under that agent's record. Every other read is left alone and not reported.
  *   - A command that could change files is stopped until an action is approved: before that, only plainly read-only
- *     commands (ls, cat, grep, git status, diff and log, running the tests, and the like) run. Claude Code's own
- *     approval, even in auto mode, is not Optiseed's.
+ *     commands (ls, cat, grep, git status, diff and log, running the tests, and the like) run, and only on the project:
+ *     a test runner pointed at a file outside it, or a `cd` out of it, could run code the agent wrote elsewhere. Claude
+ *     Code's own approval, even in auto mode, is not Optiseed's.
+ *   - An edit outside the project is stopped too until an action is approved (a file such as ~/.gitconfig or ~/.npmrc
+ *     can make a read-only command run a program), except in the system's temporary folder and Claude Code's own notes
+ *     (~/.claude/projects, ~/.claude/plans), where nothing runs by itself.
  *   - Once an action is approved, commands, and edits outside the project, are left to Claude Code's own permission
  *     prompts; what a command changed is checked against the scope when the work reaches GitHub.
  *   - If anything is missing (not set up, no copy yet, the server unreachable), it stays out of the way: Claude Code's
@@ -33,7 +37,7 @@
  *   curl -fsSL https://app.optiseed.io/optiseed-hook.mjs -o ~/.optiseed/hook.mjs && node ~/.optiseed/hook.mjs init
  */
 import { appendFileSync, chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { createHash } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
@@ -105,7 +109,7 @@ export function isProtected(tool, input, cwd, projectDir, home = HOME) {
   if (typeof raw !== "string" || !raw) return false;
   const abs = resolve(cwd || projectDir, raw);
   const under = (dir) => abs === dir || abs.startsWith(dir.endsWith("/") ? dir : dir + "/");
-  return under(home) || [join(projectDir, ".claude", "settings.json"), join(projectDir, ".claude", "settings.local.json"), join(homedir(), ".claude", "settings.json"), join(homedir(), ".claude.json")].includes(abs);
+  return under(home) || [join(projectDir, ".claude", "settings.json"), join(projectDir, ".claude", "settings.local.json"), join(homedir(), ".claude", "settings.json"), join(homedir(), ".claude", "settings.local.json"), join(homedir(), ".claude.json")].includes(abs);
 }
 
 const decide = (decision, reason) => ({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: decision, permissionDecisionReason: reason } });
@@ -167,13 +171,16 @@ function readsOnly(words, raw) {
   if (!READERS.has(name.toLowerCase())) return false;
   switch (name.toLowerCase()) {
     case "find": return !/(^|\s)-(delete|exec|execdir|ok|okdir|fprint|fprint0|fprintf|fls)(\s|$)/.test(rest);
-    case "sort": case "tree": return !/(^|\s)-o/.test(rest);
+    case "sort": return !/(^|\s)(-o|--output|--compress-program)/.test(rest);
+    case "tree": return !/(^|\s)-o/.test(rest);
+    case "rg": return !/(^|\s)--pre(=|\s|$)/.test(rest);
     case "sed": return !/(^|\s)(-[a-zA-Z]*i|--in-place)/.test(rest) && !/[\s;'"}0-9$/]([wWe])(\s|$|['";}])/.test(raw);
     case "git": {
       let i = 0;
-      while (i < args.length && args[i].startsWith("-")) { if (args[i] === "-c") return false; i += args[i] === "-C" ? 2 : 1; }
+      while (i < args.length && args[i].startsWith("-")) { if (args[i] === "-c" || /^--(git-dir|work-tree|exec-path|config-env)/.test(args[i])) return false; i += args[i] === "-C" ? 2 : 1; }
       const sub = args[i], more = args.slice(i + 1);
-      if (!GIT_READS.has(sub) || /--output|--ext-diff|--exec/.test(rest)) return false;
+      if (!GIT_READS.has(sub) || /--output|--ext-diff|--exec|--open-files-in-pager|--textconv/.test(rest)) return false;
+      if (sub === "grep" && more.some((a) => /^-[a-zA-Z]*O/.test(a))) return false;   // -O opens the matches in a program
       if (sub === "branch") return more.every((a) => ["-a", "-r", "-v", "-vv", "--list", "--all", "--remotes", "--show-current"].includes(a));
       if (sub === "tag") return more.every((a) => ["-l", "--list"].includes(a));
       if (sub === "remote") return more.every((a) => a === "-v");
@@ -203,7 +210,26 @@ function readsOnly(words, raw) {
   }
 }
 
-export function isReadOnly(command) {
+/**
+ * Whether a path a command names stays inside the project. Only checked for the programs that run code (the test runners
+ * and git, whose settings can name a program) and for `cd`: anything else on the list only reads, wherever it points.
+ */
+const RUNS_CODE = new Set(["git", "npm", "pnpm", "yarn", "bun", "npx", "pytest", "python", "python3", "go", "cargo", "node"]);
+const looksLikePath = (a) => a.includes("/") || a.startsWith("~") || a.startsWith("..") || a === ".";
+function staysInside(words, at, projectDir) {
+  const inside = (p) => { const r = relative(projectDir, resolve(at, p.startsWith("~") ? join(homedir(), p.slice(1)) : p)); return r === "" || (r !== ".." && !r.startsWith("../") && !isAbsolute(r)); };
+  for (const w of words.slice(1)) {
+    const value = w.startsWith("-") && w.includes("=") ? w.slice(w.indexOf("=") + 1) : w;
+    if (looksLikePath(value) && !inside(value)) return false;
+  }
+  return true;
+}
+
+/**
+ * `ctx` ({ cwd, projectDir }) also keeps it to the project: the command must start inside it, every `cd` must stay inside
+ * it, and a program that runs code must not be pointed at a file outside it. Without `ctx` only the command is judged.
+ */
+export function isReadOnly(command, ctx) {
   const raw = String(command ?? "");
   if (!raw.trim() || /`|\$\(/.test(raw)) return false;               // a command inside the command
   let c = unquote(raw);
@@ -212,14 +238,36 @@ export function isReadOnly(command) {
   if (/>|<<|<\(/.test(c)) return false;                                  // a redirect writes a file
   const parts = c.split(/&&|\|\||[;|&\n]/).map((x) => x.trim()).filter(Boolean);
   if (!parts.length) return false;
+  const projectDir = ctx?.projectDir ? resolve(ctx.projectDir) : null;
+  let at = projectDir ? resolve(projectDir, ctx.cwd || projectDir) : null;
+  if (projectDir && !staysInside(["cd", at], projectDir, projectDir)) return false;    // started outside the project
   return parts.every((part) => {
     const words = part.replace(/^[({!\s]+|[)}\s]+$/g, "").split(/\s+/).filter(Boolean);
     while (words.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[0])) { if (!SAFE_ENV.has(words[0].split("=")[0])) return false; words.shift(); }
     if (!words.length) return false;
     if (words[0].includes("/") || /['"]/.test(words[0])) return false;   // a program by path, or a quoted name
-    return readsOnly(words, raw);
+    if (!readsOnly(words, raw)) return false;
+    if (!projectDir) return true;
+    const name = words[0].toLowerCase();
+    if (name === "cd") {
+      const to = words[1] ?? "~";
+      if (to === "-" || !staysInside(["cd", to], at, projectDir)) return false;
+      at = resolve(at, to.startsWith("~") ? join(homedir(), to.slice(1)) : to);
+      return true;
+    }
+    return !RUNS_CODE.has(name) || staysInside(words, at, projectDir);
   });
 }
+/** Outside the project, before approval, an agent may still write where nothing runs by itself. */
+export function freeOutside(tool, input, cwd, projectDir, userHome = homedir(), temp = tmpdir()) {
+  const raw = tool === "NotebookEdit" ? input?.notebook_path : input?.file_path;
+  if (typeof raw !== "string" || !raw) return false;
+  const abs = resolve(cwd || projectDir, raw);
+  const inside = (dir) => { const r = relative(dir, abs); return r !== "" && r !== ".." && !r.startsWith("../") && !isAbsolute(r); };
+  return [temp, "/tmp", "/private/tmp", join(userHome, ".claude", "projects"), join(userHome, ".claude", "plans")].some(inside);
+}
+export const OUTSIDE_STOP_REASON = "Optiseed: this edit is outside the project, and no action is approved yet. Before approval an agent writes only " +
+  "in the project's approved scope, the system's temporary folder, or Claude Code's own notes. Propose the work first with the optiseed MCP tool propose_action.";
 export const COMMAND_STOP_REASON = "Optiseed: this command could change files, and no approved action covers it. Before an action is approved, " +
   "only read-only commands run (ls, cat, grep, git status, diff and log, the tests). To change anything, propose it first with the optiseed MCP " +
   "tool propose_action; once get_action shows it approved, run the command again.";
@@ -256,12 +304,16 @@ export function decideStep(input, state, projectDir, now = Date.now(), home = HO
   if (command && namesProtected(input?.tool_input?.command)) return { step: { tool, target: programsOf(input?.tool_input?.command), decision: "stopped", at, action: null }, output: decide("deny", COMMAND_PROTECTED_REASON) };
   if (command) {
     const programs = programsOf(input?.tool_input?.command);
-    if (!state || open.length || isReadOnly(input?.tool_input?.command)) return { step: { tool, target: programs, decision: "prompt", at, action: open[0]?.id ?? null }, output: null };
+    if (!state || open.length || isReadOnly(input?.tool_input?.command, { cwd: input?.cwd, projectDir })) return { step: { tool, target: programs, decision: "prompt", at, action: open[0]?.id ?? null }, output: null };
     return { step: { tool, target: programs, decision: "stopped", at, action: null }, output: decide("deny", COMMAND_STOP_REASON) };
   }
   const target = targetOf(tool, input?.tool_input, input?.cwd, projectDir);
   if (isProtected(tool, input?.tool_input, input?.cwd, projectDir, home)) return { step: { tool, target, decision: "stopped", at, action: null }, output: decide("deny", PROTECTED_REASON) };
-  if (!state || target === OUTSIDE) return { step: { tool, target, decision: "prompt", at, action: null }, output: null };
+  if (!state) return { step: { tool, target, decision: "prompt", at, action: null }, output: null };
+  if (target === OUTSIDE) {
+    if (open.length || freeOutside(tool, input?.tool_input, input?.cwd, projectDir)) return { step: { tool, target, decision: "prompt", at, action: null }, output: null };
+    return { step: { tool, target, decision: "stopped", at, action: null }, output: decide("deny", OUTSIDE_STOP_REASON) };
+  }
   const covering = target ? open.find((o) => inScope(target, o.scope)) : undefined;
   if (covering) return { step: { tool, target, decision: "go", at, action: covering.id }, output: decide("allow", `Optiseed: inside the approved action "${covering.title}"`) };
   if (open.length) return { step: { tool, target, decision: "stopped", at, action: null }, output: decide("deny", scopeReason(target, open)) };
@@ -281,12 +333,21 @@ function writePrivate(p, value) {
 }
 const projectsFile = () => join(HOME, "projects.json");
 
+/** A server the key may be sent to: https, or plain http only on this machine (for running Optiseed locally). */
+export function safeServer(url) {
+  try {
+    const u = new URL(String(url));
+    return u.protocol === "https:" || (u.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(u.hostname));
+  } catch { return false; }
+}
+
 /** The key for this project: OPTISEED_KEY, or the folder (or the nearest folder above it) set up with init. */
 function setupFor(projectDir) {
-  if (process.env.OPTISEED_KEY) return { key: process.env.OPTISEED_KEY, server: process.env.OPTISEED_URL || DEFAULT_SERVER };
+  const checked = (setup) => (safeServer(setup.server) ? setup : null);   // never send the key in the clear
+  if (process.env.OPTISEED_KEY) return checked({ key: process.env.OPTISEED_KEY, server: process.env.OPTISEED_URL || DEFAULT_SERVER });
   const all = readJson(projectsFile()) || {};
   for (let d = resolve(projectDir); ; d = dirname(d)) {
-    if (all[d]?.key) return { key: all[d].key, server: all[d].server || DEFAULT_SERVER };
+    if (all[d]?.key) return checked({ key: all[d].key, server: all[d].server || DEFAULT_SERVER });
     if (dirname(d) === d) return null;
   }
 }
@@ -316,7 +377,7 @@ function syncInBackground(setup) {
 
 async function sync() {
   const setup = { key: process.env.OPTISEED_KEY, server: process.env.OPTISEED_URL || DEFAULT_SERVER };
-  if (!setup.key) return;
+  if (!setup.key || !safeServer(setup.server)) return;
   const id = idOf(setup.key), lock = lockFile(id);
   try {
     if (existsSync(lock) && Date.now() - statSync(lock).mtimeMs < 30_000) return;   // another sync is running
@@ -359,8 +420,10 @@ async function preToolUse() {
   const tool = String(input.tool_name ?? "");
   const target = EDIT_TOOLS.has(tool) ? targetOf(tool, input.tool_input, input.cwd, projectDir) : null;
   const command = COMMAND_TOOLS.has(tool) ? input.tool_input?.command : null;
-  const wouldStopEdit = target && target !== OUTSIDE && !isProtected(tool, input.tool_input, input.cwd, projectDir) && !openActions(state).some((o) => inScope(target, o.scope));
-  const wouldStopCommand = command != null && state && !namesProtected(command) && !openActions(state).length && !isReadOnly(command);
+  const wouldStopEdit = target && !isProtected(tool, input.tool_input, input.cwd, projectDir) && (target === OUTSIDE
+    ? state && !openActions(state).length && !freeOutside(tool, input.tool_input, input.cwd, projectDir)
+    : !openActions(state).some((o) => inScope(target, o.scope)));
+  const wouldStopCommand = command != null && state && !namesProtected(command) && !openActions(state).length && !isReadOnly(command, { cwd: input.cwd, projectDir });
   if (wouldStopEdit || wouldStopCommand) {
     state = await fetchState(setup, 2000).catch(() => state);
   }
@@ -403,6 +466,7 @@ async function init(given, server) {
   const key = given || saved?.key;                 // no key: upgrade this folder with the key it was set up with
   server ||= given ? DEFAULT_SERVER : saved?.server || DEFAULT_SERVER;
   if (!key || !key.startsWith("osa_live_")) { console.error("Give the agent's key: node ~/.optiseed/hook.mjs init osa_live_…"); process.exit(1); }
+  if (!safeServer(server)) { console.error(`The server must be an https address (or http on localhost), so the key is never sent in the clear: ${server}`); process.exit(1); }
   mkdirSync(HOME, { recursive: true, mode: 0o700 });
   const installed = join(HOME, "hook.mjs");
   if (resolve(SELF) !== installed) copyFileSync(SELF, installed);

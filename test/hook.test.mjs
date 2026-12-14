@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { homedir, tmpdir } from "node:os";
 import { chmodSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { connectMcp, mcpEntry, COMMAND_PROTECTED_REASON, COMMAND_STOP_REASON, decideStep, isReadOnly, READ_PROTECTED_REASON, readsKeys, globToRegex, inScope, MATCHER, namesProtected, openActions, PROTECTED_REASON, programsOf, STOP_REASON, targetOf } from "../optiseed-hook.mjs";
+import { connectMcp, mcpEntry, freeOutside, OUTSIDE_STOP_REASON, safeServer, COMMAND_PROTECTED_REASON, COMMAND_STOP_REASON, decideStep, isReadOnly, READ_PROTECTED_REASON, readsKeys, globToRegex, inScope, MATCHER, namesProtected, openActions, PROTECTED_REASON, programsOf, STOP_REASON, targetOf } from "../optiseed-hook.mjs";
 
 // What the hook decides, offline: edits need an approved action; inside its scope they go ahead without a prompt;
 // the hook's own files are never the agent's to change; anything it cannot judge is left to Claude Code's prompts.
@@ -43,10 +43,10 @@ describe("what the hook decides", () => {
     assert.equal(r.step.target, "curl, npm");
     assert.doesNotMatch(JSON.stringify(r.step), /secret123|Bearer/);
   });
-  test("with no local copy yet, or an edit outside the project, it stays out of the way", () => {
+  test("with no local copy yet, or an edit outside the project once an action is approved, it stays out of the way", () => {
     const a = decideStep(edit("src/a.ts"), null, PROJECT, NOW);
     assert.equal(a.output, null); assert.equal(a.step.decision, "prompt");
-    const b = decideStep(edit("/etc/hosts"), none, PROJECT, NOW);
+    const b = decideStep(edit("/etc/hosts"), fresh, PROJECT, NOW);
     assert.equal(b.output, null); assert.equal(b.step.target, "(outside the project)");
     assert.equal(targetOf("Edit", { file_path: "../other/x.ts" }, PROJECT, PROJECT), "(outside the project)");
   });
@@ -177,5 +177,44 @@ describe("set up connects Optiseed's MCP tools too", () => {
   });
   test("without Claude Code's command it says so instead of failing", () => {
     assert.equal(connectMcp("osa_live_x", "https://app.optiseed.io", tmpdir(), "/nonexistent/claude"), false);
+  });
+});
+
+describe("before approval, nothing outside the project can be made to run", () => {
+  const H = homedir();
+  test("an edit outside the project is stopped, except in the temporary folder and Claude Code's notes", () => {
+    for (const f of [join(H, ".gitconfig"), join(H, ".npmrc"), join(H, ".zshrc"), "/etc/hosts", "../other/x.js"]) {
+      const r = decideStep(edit(f), none, PROJECT, NOW, HOME);
+      assert.equal(r.step.decision, "stopped", f);
+      assert.equal(reason(r), OUTSIDE_STOP_REASON);
+    }
+    for (const f of [join(tmpdir(), "scratch.md"), "/tmp/x.md", join(H, ".claude", "projects", "p", "memory", "a.md"), join(H, ".claude", "plans", "plan.md")]) {
+      assert.equal(decideStep(edit(f), none, PROJECT, NOW, HOME).output, null, f);
+      assert.equal(freeOutside("Write", { file_path: f }, PROJECT, PROJECT), true, f);
+    }
+    assert.equal(decideStep(edit(join(H, ".claude", "settings.local.json")), fresh, PROJECT, NOW, HOME).step.decision, "stopped");
+  });
+  test("a test runner or git pointed outside the project, or a cd out of it, is not read-only", () => {
+    const ctx = { cwd: PROJECT, projectDir: PROJECT };
+    for (const c of ["npm test", "npx vitest run src", "node --test test/a.test.mjs", "go test ./...", "cd src && npm test", "git log origin/main", "git diff HEAD~1", "python3 -m pytest tests"])
+      assert.equal(isReadOnly(c, ctx), true, c);
+    for (const c of ["node --test /tmp/x.mjs", "cd /tmp && npm test", "npx vitest --config=/tmp/v.js", "git -C /tmp/r log", "cd .. && git log",
+      "cd && ls", "cd - && ls", "python3 -m pytest ../other", "npm --prefix ../evil test", "pytest ~/x_test.py"])
+      assert.equal(isReadOnly(c, ctx), false, c);
+    assert.equal(isReadOnly("npm test", { cwd: "/tmp", projectDir: PROJECT }), false);
+    assert.equal(isReadOnly("cat /etc/hosts", ctx), true);   // reading elsewhere runs nothing
+    assert.equal(decideStep(bash("node --test /tmp/x.mjs"), none, PROJECT, NOW).step.decision, "stopped");
+  });
+  test("options that make a reader run a program are not read-only", () => {
+    for (const c of ["rg --pre ./x foo", "rg --pre=./x foo", "sort --compress-program=gzip a", "git grep -O foo", "git grep --open-files-in-pager foo",
+      "git --git-dir=/tmp/x/.git log", "git --work-tree=/tmp log", "git log --textconv"])
+      assert.equal(isReadOnly(c), false, c);
+  });
+});
+
+describe("the key is never sent in the clear", () => {
+  test("https, or http on this machine only", () => {
+    for (const u of ["https://app.optiseed.io", "http://localhost:3000", "http://127.0.0.1:3001"]) assert.equal(safeServer(u), true, u);
+    for (const u of ["http://app.optiseed.io", "http://evil.example", "ftp://x", "not a url", ""]) assert.equal(safeServer(u), false, u);
   });
 });
