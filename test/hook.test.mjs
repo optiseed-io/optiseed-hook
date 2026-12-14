@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { homedir, tmpdir } from "node:os";
 import { chmodSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { connectMcp, mcpEntry, freeOutside, OUTSIDE_STOP_REASON, safeServer, COMMAND_PROTECTED_REASON, COMMAND_STOP_REASON, decideStep, isReadOnly, READ_PROTECTED_REASON, readsKeys, globToRegex, inScope, MATCHER, namesProtected, openActions, PROTECTED_REASON, programsOf, STOP_REASON, targetOf } from "../optiseed-hook.mjs";
+import { connectMcp, mcpEntry, freeOutside, OUTSIDE_STOP_REASON, safeServer, COMMAND_PROTECTED_REASON, COMMAND_STOP_REASON, decideStep, isReadOnly, READ_PROTECTED_REASON, readsKeys, globToRegex, inScope, MATCHER, namesProtected, openActions, PROTECTED_REASON, programsOf, REVIEW_REASON, reviewsPullRequest, STOP_REASON, targetOf } from "../optiseed-hook.mjs";
 
 // What the hook decides, offline: edits need an approved action; inside its scope they go ahead without a prompt;
 // the hook's own files are never the agent's to change; anything it cannot judge is left to Claude Code's prompts.
@@ -104,6 +104,25 @@ describe("the hook cannot be turned off from the shell", () => {
     assert.equal(d.step.decision, "stopped");
     assert.equal(reason(d), COMMAND_PROTECTED_REASON);
     assert.equal(decideStep({ tool_name: "Bash", tool_input: { command: "npm test" }, cwd: "/p" }, null, "/p").output, null);
+  });
+});
+
+describe("an agent never reviews a pull request", () => {
+  test("reviews and approvals are recognised, however they are sent", () => {
+    for (const c of ["gh pr review 12 --approve", "gh pr review --request-changes -b no", "gh -R acme/app pr review 3 --comment -b ok", "cd app && gh pr review 7 -a",
+      "/opt/homebrew/bin/gh pr review 1 --approve", "gh api repos/acme/app/pulls/12/reviews -f event=APPROVE", "gh api -X POST repos/acme/app/pulls/12/reviews",
+      "gh api --method PUT repos/acme/app/pulls/12/reviews/9/events -f event=APPROVE", "curl -XPOST https://api.github.com/repos/acme/app/pulls/12/reviews -d '{\"event\":\"APPROVE\"}'",
+      "gh api graphql -f query='mutation { addPullRequestReview(input: {pullRequestId: \"x\", event: APPROVE}) { clientMutationId } }'"]) assert.equal(reviewsPullRequest(c), true, c);
+    for (const c of ["gh pr view 12", "gh pr list", "gh pr checks 12", "gh api repos/acme/app/pulls/12/reviews", "gh pr create --title x --body y", "git log --grep review", "npm run review"])
+      assert.equal(reviewsPullRequest(c), false, c);
+  });
+  test("such a command is stopped at every level, before and after approval", () => {
+    for (const state of [null, none, fresh]) {
+      const d = decideStep(bash("gh pr review 12 --approve"), state, PROJECT, NOW, HOME);
+      assert.equal(d.step.decision, "stopped");
+      assert.equal(reason(d), REVIEW_REASON);
+    }
+    assert.equal(decideStep(bash("gh pr view 12"), fresh, PROJECT, NOW, HOME).output, null);
   });
 });
 

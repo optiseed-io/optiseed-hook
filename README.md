@@ -45,6 +45,7 @@ network to let work through.
 | An edit in the project that no approved action covers | Stopped; the agent is told to propose it first, or which scopes it has |
 | An edit to the hook's own files or to Claude Code's settings | Always stopped: a person changes those |
 | A command that names those files, the `.claude` folder, or `disableAllHooks` | Stopped |
+| A command that reviews a pull request: `gh pr review`, or a review written through GitHub's API (`gh api`, `curl`) | Always stopped, at every level: the agent runs under its person's GitHub login, so its approval would count as theirs. Reviews are for people. Reading reviews still works |
 | A read or search that reaches the files holding agent keys (`~/.optiseed`, `~/.claude.json`) | Stopped: with another agent's key, an agent could act under that agent's record |
 | A command that could change files, while no action is approved | Stopped. Before approval only plainly read-only commands run: `ls`, `cat`, `grep`, `git status`, `diff` and `log`, `gh pr view` and `list`, the test runners, and the like, with no redirect and no command inside a command. Test runners and `git` run only on the project: pointed at a file outside it, or after a `cd` out of it, they are stopped too. Claude Code's own approval, auto mode included, is not Optiseed's |
 | An edit outside the project, while no action is approved | Stopped (a file such as `~/.gitconfig` or `~/.npmrc` can make a read-only command run a program), except in the system's temporary folder and Claude Code's own notes (`~/.claude/projects`, `~/.claude/plans`) |
@@ -74,7 +75,8 @@ A report is what the agent did, never whether it worked: outcomes come only from
 - **Other tools.** It is a Claude Code hook. Codex, Cursor and cloud agents are measured by Optiseed after the fact,
   not stopped before.
 - **A determined agent with a shell.** The command checks read the command's text, so a script that builds a path can
-  get past the protected-files check, and once an action is approved a command is not checked against its scope.
+  get past the protected-files check or the review check, and once an action is approved a command is not checked against
+  its scope.
   Optiseed shows a hook that goes quiet; checking what a pull request changed against its action's scope, on GitHub,
   is planned.
 - **Your own permission settings.** It never approves a command; it only stops what it must and passes edits that an

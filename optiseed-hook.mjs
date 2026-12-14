@@ -22,6 +22,8 @@
  *     (~/.claude/projects, ~/.claude/plans), where nothing runs by itself.
  *   - Once an action is approved, commands, and edits outside the project, are left to Claude Code's own permission
  *     prompts; what a command changed is checked against the scope when the work reaches GitHub.
+ *   - A command that reviews a pull request (`gh pr review`, or a review written through GitHub's API) is always
+ *     stopped, at every level: an agent runs under its person's GitHub login, and reviews are for people.
  *   - If anything is missing (not set up, no copy yet, the server unreachable), it stays out of the way: Claude Code's
  *     own prompts apply as if it were not there.
  *
@@ -135,6 +137,22 @@ export function namesProtected(command) {
   return /\.optiseed/i.test(c) || /\.claude\.json/i.test(c) || /\.claude\/settings/i.test(c) || /(^|[\s'"=:/])\.claude\/?(?=$|[\s'";|&)<>])/i.test(c) || /disableAllHooks/i.test(c);
 }
 export const COMMAND_PROTECTED_REASON = "Optiseed: this command touches the files that control the Optiseed hook or Claude Code's settings. Agents do not run it; ask a person.";
+
+/**
+ * Whether a shell command reviews a pull request: `gh pr review` (approve, request changes or comment), a write to a
+ * pull request's reviews through GitHub's API (`gh api`, curl), or the GraphQL mutations that add or submit a review.
+ * An agent runs under its person's GitHub login, so a review by an agent would count as that person's: outcomes come
+ * from people, never from the agent. Stopped at every level, before and after approval. Reading reviews still works.
+ */
+export function reviewsPullRequest(command) {
+  const c = String(command ?? "").replace(/\\/g, "/");
+  if (/(^|[\s;&|(/])gh\s+(?:-{1,2}\S+\s+(?:[^-\s]\S*\s+)?)*pr\s+review(\s|$)/i.test(c)) return true;
+  if (/(add|submit)PullRequestReview|PullRequestReview(Thread)?Input/i.test(c)) return true;
+  if (!/pulls\/[^\s'"]*\/reviews/i.test(c)) return false;
+  return /(^|\s)(-X|--method|--request)(\s+|=)?['"]?(POST|PUT|PATCH|DELETE)\b/i.test(c) || /(^|\s)(-f|-F|--field|--raw-field|--input|-d|--data\S*|--json)(\s|=|$)/.test(c);
+}
+export const REVIEW_REASON = "Optiseed: reviews are for people. You run under your person's GitHub login, so a review or approval from you would " +
+  "count as theirs. Do not approve, request changes on or review a pull request; ask a person to review it.";
 
 /**
  * Whether a shell command plainly only reads: every program it runs is on a short list of readers (ls, cat, grep,
@@ -307,6 +325,7 @@ export function decideStep(input, state, projectDir, now = Date.now(), home = HO
   const open = openActions(state, now);
   const at = new Date(now).toISOString();
   if (command && namesProtected(input?.tool_input?.command)) return { step: { tool, target: programsOf(input?.tool_input?.command), decision: "stopped", at, action: null }, output: decide("deny", COMMAND_PROTECTED_REASON) };
+  if (command && reviewsPullRequest(input?.tool_input?.command)) return { step: { tool, target: programsOf(input?.tool_input?.command), decision: "stopped", at, action: null }, output: decide("deny", REVIEW_REASON) };
   if (command) {
     const programs = programsOf(input?.tool_input?.command);
     if (!state || open.length || isReadOnly(input?.tool_input?.command, { cwd: input?.cwd, projectDir })) return { step: { tool, target: programs, decision: "prompt", at, action: open[0]?.id ?? null }, output: null };
