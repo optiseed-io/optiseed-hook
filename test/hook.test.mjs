@@ -205,6 +205,12 @@ describe("before approval, nothing outside the project can be made to run", () =
     assert.equal(isReadOnly("cat /etc/hosts", ctx), true);   // reading elsewhere runs nothing
     assert.equal(decideStep(bash("node --test /tmp/x.mjs"), none, PROJECT, NOW).step.decision, "stopped");
   });
+  test("GitHub's CLI may read pull requests, issues and runs, and nothing more", () => {
+    for (const c of ["gh pr list", "gh pr view 1 --json state", "gh pr checks 1", "gh pr diff 1", "gh issue view 3", "gh run list -R a/b", "gh repo view"])
+      assert.equal(isReadOnly(c, { cwd: PROJECT, projectDir: PROJECT }), true, c);
+    for (const c of ["gh pr create", "gh pr merge 1", "gh pr checkout 1", "gh api repos/a/b", "gh issue close 3", "gh run rerun 1", "gh auth token", "gh"])
+      assert.equal(isReadOnly(c), false, c);
+  });
   test("options that make a reader run a program are not read-only", () => {
     for (const c of ["rg --pre ./x foo", "rg --pre=./x foo", "sort --compress-program=gzip a", "git grep -O foo", "git grep --open-files-in-pager foo",
       "git --git-dir=/tmp/x/.git log", "git --work-tree=/tmp log", "git log --textconv"])

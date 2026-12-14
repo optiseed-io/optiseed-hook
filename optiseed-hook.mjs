@@ -14,7 +14,7 @@
  *     reaches the files holding agent keys (~/.optiseed and ~/.claude.json): with another agent's key an agent could
  *     act under that agent's record. Every other read is left alone and not reported.
  *   - A command that could change files is stopped until an action is approved: before that, only plainly read-only
- *     commands (ls, cat, grep, git status, diff and log, running the tests, and the like) run, and only on the project:
+ *     commands (ls, cat, grep, git status, diff and log, gh pr view and list, running the tests, and the like) run, and only on the project:
  *     a test runner pointed at a file outside it, or a `cd` out of it, could run code the agent wrote elsewhere. Claude
  *     Code's own approval, even in auto mode, is not Optiseed's.
  *   - An edit outside the project is stopped too until an action is approved (a file such as ~/.gitconfig or ~/.npmrc
@@ -146,7 +146,7 @@ const READERS = new Set(["ls", "cat", "head", "tail", "wc", "grep", "egrep", "fg
   "which", "type", "file", "stat", "du", "df", "tree", "diff", "cmp", "sort", "uniq", "cut", "tr", "jq", "date", "whoami",
   "uname", "cd", "true", "false", "test", "[", "basename", "dirname", "realpath", "nl", "column", "sha256sum", "shasum",
   "md5", "md5sum", "sed", "git", "npm", "pnpm", "yarn", "bun", "npx", "pytest", "python", "python3", "go", "cargo", "node",
-  "get-childitem", "get-content", "select-string", "get-location"]);
+  "get-childitem", "get-content", "select-string", "get-location", "gh"]);
 const SAFE_ENV = new Set(["CI", "NODE_ENV", "FORCE_COLOR", "NO_COLOR", "TZ", "LANG", "LC_ALL"]);
 const GIT_READS = new Set(["status", "diff", "log", "show", "rev-parse", "ls-files", "ls-tree", "blame", "describe",
   "shortlog", "grep", "cat-file", "branch", "remote", "stash", "config", "tag"]);
@@ -206,6 +206,11 @@ function readsOnly(words, raw) {
     case "cargo": return ["test", "check"].includes(args[0]);
     case "node": return args[0] === "--test";
     case "pytest": return !WRITE_FLAGS.test(rest);
+    case "gh": {
+      // GitHub's CLI, reading only: pull requests, issues, runs and the repository, never `gh api` (it can write)
+      const reads = { pr: ["list", "view", "status", "diff", "checks"], issue: ["list", "view", "status"], run: ["list", "view", "watch"], repo: ["view"], release: ["list", "view"] };
+      return (reads[args[0]] ?? []).includes(args[1]);
+    }
     default: return true;
   }
 }
