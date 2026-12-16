@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { homedir, tmpdir } from "node:os";
 import { chmodSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { connectMcp, mcpEntry, freeOutside, OUTSIDE_STOP_REASON, safeServer, COMMAND_PROTECTED_REASON, COMMAND_STOP_REASON, decideStep, isReadOnly, READ_PROTECTED_REASON, readsKeys, globToRegex, inScope, MATCHER, namesProtected, openActions, PROTECTED_REASON, programsOf, REVIEW_REASON, reviewsPullRequest, STOP_REASON, targetOf } from "../optiseed-hook.mjs";
+import { connectMcp, mcpEntry, freeOutside, OUTSIDE_STOP_REASON, safeServer, COMMAND_PROTECTED_REASON, COMMAND_STOP_REASON, decideStep, isReadOnly, READ_PROTECTED_REASON, readsKeys, globToRegex, inScope, MATCHER, namesProtected, openActions, PROTECTED_REASON, programsOf, REVIEW_REASON, reviewsPullRequest, STOP_REASON, targetOf, readShell, commandReadsKeys } from "../optiseed-hook.mjs";
 
 // What the hook decides, offline: edits need an approved action; inside its scope they go ahead without a prompt;
 // the hook's own files are never the agent's to change; anything it cannot judge is left to Claude Code's prompts.
@@ -241,5 +241,55 @@ describe("the key is never sent in the clear", () => {
   test("https, or http on this machine only", () => {
     for (const u of ["https://app.optiseed.io", "http://localhost:3000", "http://127.0.0.1:3001"]) assert.equal(safeServer(u), true, u);
     for (const u of ["http://app.optiseed.io", "http://evil.example", "ftp://x", "not a url", ""]) assert.equal(safeServer(u), false, u);
+  });
+});
+
+describe("a command is judged as the shell will read it", () => {
+  const ctx = { cwd: PROJECT, projectDir: PROJECT };
+  const words = (c) => readShell(c, { home: "/h" }).commands.map((list) => list.map((w) => w.text));
+  test("quotes, backslashes, ~ and $HOME are resolved; what is not plain is not sure", () => {
+    assert.deepEqual(words(`find "-delete" -de\\lete '-x y' ~/a "$HOME/b" "~"`), [["find", "-delete", "-delete", "-x y", "/h/a", "/h/b", "~"]]);
+    assert.deepEqual(words("a 'x;y' && b | c; d 2>&1 >/dev/null # e"), [["a", "x;y"], ["b"], ["c"], ["d"]]);
+    for (const c of ["ls $(x)", "ls `x`", 'ls "$(x)"', "ls > a", "ls >& a", "cat <<E", "ls {a,b}", "ls 'a", "ls ${x:-y}", "f() { x; }", "ls *(e:x:)", "ls ''~", 'ls $"a"', "ls <(x)", "ls a"])
+      assert.equal(readShell(c).sure, false, c);
+  });
+  test("quoting an option, a path or a folder does not hide it", () => {
+    for (const c of ['find src "-delete"', "find src -de\\lete", 'sort a "-o" b', 'sed "-i" s/a/b/ f', 'node --test "/tmp/x.mjs"', "node --test $TMPDIR/x.mjs", "node --test {/tmp/x.mjs,}",
+      'cd "/tmp/x" && npm test', "go test -exec touch ./...", "npx vitest -c/tmp/v.js", "npm test -- --globalSetup=/tmp/x.js", "node --test --test-reporter=data:text/javascript,1",
+      "sort --files0-from=/tmp/list", "<test touch x", "git <status checkout .", "sed <1p 'w out'", "printf '%d' 'path[$(touch x)]'", "printf -v PATH /tmp/x && ls", "[ 'a[$(touch x)]' -eq 0 ]", "sort --outp=x a", "uniq a b", "npx tsc --noEmit false"])
+      assert.equal(isReadOnly(c, ctx), false, c);
+    for (const c of ["echo “ \"; touch x; \"”", "ls | sort { Remove-Item x }"]) assert.equal(isReadOnly(c, { ...ctx, powershell: true }), false, c);
+  });
+  test("ordinary reading, searching and testing still runs", () => {
+    for (const c of ["git diff main...HEAD --stat", "git show HEAD:src/a.ts", `grep -n "it's" README.md`, "npx vitest run src/a.test.ts -t 'adds a user'", "npx tsc --noEmit -p tsconfig.json", "pytest -q tests/test_a.py::test_b",
+      "go test ./... -run TestX -v", 'node --test "test/**/*.test.mjs"', "find . -name '*.md' -not -path './node_modules/*'", 'echo "---" && cat a.md', "cat a 2>/dev/null || echo none", "git ls-files | grep -E '\\.(ts|js)$'",
+      "npx eslint . --ext .ts,.tsx --max-warnings 0", "sort a | uniq -c | sort -rn", "tr -d '\\n' < a", `cd ${PROJECT} && git status`, `git -C ${PROJECT} log -3`]) {
+      assert.equal(isReadOnly(c, ctx), true, c);
+      assert.equal(decideStep(bash(c), none, PROJECT, NOW).output, null, c);
+    }
+  });
+  test("the key files are kept from a wildcard, a search of the folder above them, and another way of writing their name", () => {
+    for (const c of ["grep -rh osa_live_ ~", "grep -R osa_live_ $HOME", "rg --hidden osa_live_ ~", "cat ~/.opt*/projects.json", "cat ~/.*/projects.json", "tail ~/.claude.jso?", "cat < ~/.opt*/projects.json", "diff -r ~ /tmp/x", "git grep --no-index osa_live_ ~",
+      "git diff --no-index /tmp/x ~", "cd ~ && grep -r osa_live_ .", "cp -R ~ /tmp/x", `bash -c "grep -r osa_live_ ~"`, 'cat ~/.opti""seed/projects.json', "cat ~/.OPTISEED/projects.json"])
+      for (const state of [none, fresh]) assert.equal(decideStep(bash(c), state, PROJECT, NOW).step.decision, "stopped", c);
+    for (const c of ["ls ~", "grep -rn login src", "grep -r login .", "rg login", "cat ~/notes.md", "find . -name a", "cp -R src /tmp/x"]) assert.equal(commandReadsKeys(c, PROJECT, PROJECT), false, c);
+    assert.equal(readsKeys("Grep", { pattern: "osa_live_", path: homedir().toUpperCase() }, PROJECT, PROJECT), true);
+  });
+  test("on a Mac .Claude is .claude, so its settings are protected however they are written", () => {
+    const wide = { ...fresh, open: [{ ...login, scope: ["**"] }] };
+    for (const f of [".Claude/settings.local.json", ".CLAUDE/Settings.json", "packages/a/.claude/settings.json"]) assert.equal(reason(decideStep(edit(f), wide, PROJECT, NOW, HOME)), PROTECTED_REASON, f);
+  });
+  test("quoting a word does not hide a review", () => {
+    for (const c of ['gh pr "review" 5 --approve', "gh 'pr' review 5 -a", "gh pr re\\view 5 --approve"]) assert.equal(reason(decideStep(bash(c), fresh, PROJECT, NOW)), REVIEW_REASON, c);
+    assert.equal(reviewsPullRequest('gh pr create --title "Add pr review notes" --body "gh pr list"'), false);
+  });
+  test("a command written to be slow to read is still judged well inside the hook's five seconds", () => {
+    for (const c of [Array.from({ length: 40 }, (_, i) => `cd d${i}`).join(" && ") + " && npm test", "cat ~/." + "*".repeat(60) + "x/y", "cat " + "'a' ".repeat(20000), "npm test " + "a=b:".repeat(50000), "ls " + "gh -a ".repeat(30000), "ls " + "pulls/".repeat(30000)]) {
+      const from = performance.now();
+      decideStep(bash(c), none, PROJECT, NOW);
+      assert.ok(performance.now() - from < 1500, c.slice(0, 30));
+    }
+    assert.equal(decideStep(bash("cat " + "a ".repeat(6000)), none, PROJECT, NOW).step.decision, "stopped");
+    assert.equal(decideStep(bash("cat " + "a ".repeat(6000)), fresh, PROJECT, NOW).output, null);
   });
 });

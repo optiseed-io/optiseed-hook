@@ -110,8 +110,8 @@ export function isProtected(tool, input, cwd, projectDir, home = HOME) {
   const raw = tool === "NotebookEdit" ? input?.notebook_path : input?.file_path;
   if (typeof raw !== "string" || !raw) return false;
   const abs = resolve(cwd || projectDir, raw);
-  const under = (dir) => abs === dir || abs.startsWith(dir.endsWith("/") ? dir : dir + "/");
-  return under(home) || [join(projectDir, ".claude", "settings.json"), join(projectDir, ".claude", "settings.local.json"), join(homedir(), ".claude", "settings.json"), join(homedir(), ".claude", "settings.local.json"), join(homedir(), ".claude.json")].includes(abs);
+  const low = abs.replace(/\\/g, "/").toLowerCase(), dir = home.replace(/\\/g, "/").toLowerCase();   // on a Mac, .Claude is .claude
+  return low === dir || low.startsWith(dir.endsWith("/") ? dir : dir + "/") || /(^|\/)(\.optiseed(\/|$)|\.claude\.json$|\.claude\/settings[^/]*\.json$)/.test(low);
 }
 
 const decide = (decision, reason) => ({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: decision, permissionDecisionReason: reason } });
@@ -133,7 +133,11 @@ export const scopeReason = (target, open) => `Optiseed: ${target} is outside the
  * the path is not caught here; the server notices a hook that goes quiet instead.
  */
 export function namesProtected(command) {
-  const c = String(command ?? "").replace(/\\/g, "/");
+  return [String(command ?? "").replace(/\\/g, "/"), withoutQuotes(command)].some(namesIt);
+}
+/** `.clau""de` and `.cl\aude` are .claude to the shell. */
+const withoutQuotes = (command) => String(command ?? "").replace(/\\\n/g, "").replace(/["'\\]/g, "");
+function namesIt(c) {
   return /\.optiseed/i.test(c) || /\.claude\.json/i.test(c) || /\.claude\/settings/i.test(c) || /(^|[\s'"=:/])\.claude\/?(?=$|[\s'";|&)<>])/i.test(c) || /disableAllHooks/i.test(c);
 }
 export const COMMAND_PROTECTED_REASON = "Optiseed: this command touches the files that control the Optiseed hook or Claude Code's settings. Agents do not run it; ask a person.";
@@ -145,7 +149,11 @@ export const COMMAND_PROTECTED_REASON = "Optiseed: this command touches the file
  * from people, never from the agent. Stopped at every level, before and after approval. Reading reviews still works.
  */
 export function reviewsPullRequest(command) {
-  const c = String(command ?? "").replace(/\\/g, "/");
+  // as written, and as the shell will read each command in it (`gh pr "review"`), leaving out words that are sentences
+  const asRead = readShell(command).commands.map((words) => words.map((w) => (/\s/.test(w.text) ? "x" : w.text)).join(" "));
+  return [String(command ?? "").replace(/\\/g, "/"), ...asRead].some(reviewsIt);
+}
+function reviewsIt(c) {
   if (/(^|[\s;&|(/])gh\s+(?:-{1,2}\S+\s+(?:[^-\s]\S*\s+)?)*pr\s+review(\s|$)/i.test(c)) return true;
   if (/(add|submit)PullRequestReview|PullRequestReview(Thread)?Input/i.test(c)) return true;
   if (!/pulls\/[^\s'"]*\/reviews/i.test(c)) return false;
@@ -155,10 +163,106 @@ export const REVIEW_REASON = "Optiseed: reviews are for people. You run under yo
   "count as theirs. Do not approve, request changes on or review a pull request; ask a person to review it.";
 
 /**
+ * A shell command as the shell will see it: its simple commands, each a list of words with quotes, backslashes, ~, $HOME
+ * and $PWD already resolved, so `"-delete"` is -delete and "/tmp/x" is /tmp/x. `sure` is false when anything in it is
+ * not plainly understood (a command inside the command, a heredoc, a redirect to a file, braces, other expansions,
+ * quotes that do not close): what is returned is then only a best effort, and nothing is taken to be read-only.
+ */
+export function readShell(command, { home = homedir(), cwd = null, powershell = false } = {}) {
+  const s = String(command ?? ""), commands = [];
+  let sure = true, words = [], w = null, target = false, depth = 0, closed = false;
+  const word = () => { if (!w) { w = { text: "", glob: false, vars: false, quoted: false, assign: false, brace: false }; if (closed) sure = false; } return w; };
+  const endWord = () => {
+    if (!w) return;
+    if (target === "in") { w.input = true; if (w.vars || /^\/dev\/(tcp|udp)/.test(w.text)) sure = false; words.push(w); }
+    else if (target) { if (w.text !== "/dev/null" || w.glob || w.vars) sure = false; } else words.push(w);
+    target = false;
+    w = null;
+  };
+  const endCommand = () => { endWord(); if (target) { sure = false; target = false; } if (words.length) commands.push(words); words = []; };
+  const variable = (i, quoted) => {              // s[i] is "$"; returns where it ends
+    const m = /^\$(?:([A-Za-z_]\w*)|\{([A-Za-z_]\w*)\})/.exec(s.slice(i, i + 80)), name = m?.[1] ?? m?.[2];
+    if (name) {
+      if (/^[:[]/.test(s.slice(i + m[0].length))) sure = false;                       // zsh: $HOME:h, $x[1]
+      if (name === "HOME") word().text += home;
+      else if (name === "PWD" && cwd && !/\bcd\b/.test(s)) word().text += cwd;
+      else { word().vars = true; w.text += m[0]; }
+      return i + m[0].length;
+    }
+    if (/[?#$!@*0-9]/.test(s[i + 1] ?? "")) { word().vars = true; w.text += s.slice(i, i + 2); return i + 2; }
+    if ((quoted ? /[\s"]/ : /\s/).test(s[i + 1] ?? " ")) { word().text += "$"; return i + 1; }          // a plain dollar sign
+    sure = false;
+    return i + 1;
+  };
+  for (let i = 0; i < s.length;) {
+    const c = s[i], next = s[i + 1];
+    if (c === "'") {
+      const end = s.indexOf("'", i + 1);
+      if (end < 0) { sure = false; word().text += s.slice(i + 1); break; }
+      word().text += s.slice(i + 1, end); w.quoted = true; i = end + 1;
+    } else if (c === '"') {
+      word().quoted = true; i++;
+      while (i < s.length && s[i] !== '"') {
+        if (s[i] === "\\" && !powershell && /[$`"\\\n]/.test(s[i + 1] ?? "")) { if (s[i + 1] !== "\n") w.text += s[i + 1]; i += 2; }
+        else if (s[i] === "$") { const to = variable(i, true); if (to === i + 1 && s[i + 1] === "(") w.text += "$"; i = to; }
+        else { if (s[i] === "`") sure = false; w.text += s[i++]; }
+      }
+      if (i >= s.length) sure = false;
+      i++;
+    } else if (c === "\\" && !powershell) { if (next === undefined) sure = false; else if (next !== "\n") { word().text += next; w.quoted = true; } i += 2; }
+    else if (c === " " || c === "\t") { endWord(); i++; }
+    else if (c === "\n" || c === ";") { endCommand(); closed = false; i++; }
+    else if (c === "$") { const to = variable(i); if (to === i + 1 && next === "(") { endCommand(); depth++; i += 2; } else i = to; }
+    else if (c === "`") { sure = false; endCommand(); i++; }
+    else if (c === "&" && next === ">") i++;                                          // &> file: as > file
+    else if (c === "|" || c === "&") { endCommand(); closed = false; i++; }
+    else if (c === "(") { if (w || words.length || target) sure = false; endCommand(); depth++; i++; }
+    else if (c === ")") { endCommand(); if (depth-- <= 0) sure = false; closed = true; i++; }
+    else if (c === "<" || c === ">") {
+      if (w && !w.quoted && /^\d$/.test(w.text)) w = null; else endWord();            // 2> : the number is not a word
+      if (c === "<") { if (/[<(>&]/.test(next ?? "")) sure = false; target = "in"; i++; continue; }  // only read: marked `input`, not an argument
+      i += next === ">" || next === "|" ? 2 : 1;
+      const to = /^&(\d|-)(?=[\s;|&)]|$)/.exec(s.slice(i, i + 3));
+      if (to) { i += 2; continue; }                                                  // 2>&1
+      if (s[i] === "&") i++;
+      if (s[i] === "(") sure = false;
+      target = true;
+    } else if (c === "#" && !w) {
+      const line = s.slice(i).split("\n", 1)[0];
+      if (!/^#[\w \t.,:/-]*$/.test(line)) sure = false;                               // a quote in a comment would hide the next line
+      i += line.length;
+    } else {
+      const start = !w;
+      if (c < " " || c === "\x7f" || /\s/.test(c)) sure = false;                       // an unusual space: shells differ on it
+      if (powershell && /[{\u2018-\u201f]/.test(c)) sure = false;                      // a script block runs; curly quotes are quotes
+      if (c === "~" && w && !w.text) sure = false;                                    // zsh: ''~ is still the home folder
+      if (start && c === "~") {
+        if (!/^~(?=[/\s;|&)<>]|$)/.test(s.slice(i, i + 2))) sure = false;             // ~someone, ~+
+        word().text += home; i++; continue;
+      }
+      if (start && c === "=") sure = false;                                           // zsh: =cmd
+      word();
+      if (c === "*" || c === "?" || c === "[") w.glob = true;
+      if (c === "=" && !w.equals) { w.equals = true; w.assign = !w.quoted && !w.vars && /^[A-Za-z_]\w*$/.test(w.text); }
+      if (c === "{") w.brace = true;
+      else if (w.brace && (c === "," || (c === "." && next === "."))) sure = false;   // {a,b}, {1..3}: more words than it shows
+      w.text += c; i++;
+    }
+  }
+  endCommand();
+  if (depth > 0) sure = false;
+  for (const list of commands) while (list.length && !list[0].quoted && ["{", "}", "!"].includes(list[0].text)) list.shift();
+  return { sure, commands: commands.filter((x) => x.length) };
+}
+
+/** The words of one command: its leading settings (`CI=1`), then the program and its arguments, and the files it is fed (`< a`). */
+const split = (all) => { const words = all.filter((w) => !w.input); let n = 0; while (n < words.length && words[n].assign) n++; return { settings: words.slice(0, n), words: words.slice(n), inputs: all.filter((w) => w.input) }; };
+
+/**
  * Whether a shell command plainly only reads: every program it runs is on a short list of readers (ls, cat, grep,
- * git status, diff and log, the test runners, and the like), nothing is written by a redirect, and nothing runs another
- * command inside it. Anything it cannot be sure of counts as a change: it errs towards stopping, never towards letting
- * a write through. Before an action is approved, only these commands run.
+ * git status, diff and log, the test runners, and the like) with options known to be harmless, nothing is written by a
+ * redirect, and nothing runs another command inside it. Anything it cannot be sure of counts as a change: it errs
+ * towards stopping, never towards letting a write through. Before an action is approved, only these commands run.
  */
 const READERS = new Set(["ls", "cat", "head", "tail", "wc", "grep", "egrep", "fgrep", "rg", "find", "pwd", "echo", "printf",
   "which", "type", "file", "stat", "du", "df", "tree", "diff", "cmp", "sort", "uniq", "cut", "tr", "jq", "date", "whoami",
@@ -168,118 +272,235 @@ const READERS = new Set(["ls", "cat", "head", "tail", "wc", "grep", "egrep", "fg
 const SAFE_ENV = new Set(["CI", "NODE_ENV", "FORCE_COLOR", "NO_COLOR", "TZ", "LANG", "LC_ALL"]);
 const GIT_READS = new Set(["status", "diff", "log", "show", "rev-parse", "ls-files", "ls-tree", "blame", "describe",
   "shortlog", "grep", "cat-file", "branch", "remote", "stash", "config", "tag"]);
-const WRITE_FLAGS = /(^|\s)(-u|--update\S*|--fix\S*|--write|--output\S*|-o)(?=\s|$)/;
+/** The only programs whose words may hold a variable: they print it or compare it, whatever it turns out to be. */
+const PRINTS = new Set(["echo", "printf", "test", "["]);
 
-/** The command with what is inside quotes emptied out, or null when its quotes do not close. */
-function unquote(command) {
-  let out = "", q = null;
-  for (let i = 0; i < command.length; i++) {
-    const ch = command[i];
-    if (q) { if (ch === "\\" && q === '"') i++; else if (ch === q) { q = null; out += ch; } continue; }
-    if (ch === "\\") { out += "x"; i++; continue; }
-    if (ch === "'" || ch === '"') q = ch;
-    out += ch;
+const set = (s) => new Set(s.split(/\s+/).filter(Boolean));
+/**
+ * The options each program that runs code may be given: alone, with a value, or with a pattern (a value that is never a
+ * path, such as a test's name). Any other option stops the command: some write files, empty a folder or load code.
+ */
+const JS = {
+  alone: set(`--run --watch --watchAll --no-watch --silent --verbose --bail --ci --coverage --no-coverage --cache --no-cache --passWithNoTests --runInBand -i
+    --onlyChanged --changed --lastCommit --findRelatedTests --runTestsByPath --detectOpenHandles --forceExit --listTests --list --color --no-color --colors --globals
+    --isolate --no-isolate --no-file-parallelism --fileParallelism --headed --quiet --no-inline-config --exit --recursive --parallel --forbid-only --fail-fast
+    --noStackTrace --no-error-on-unmatched-pattern --typecheck --hideSkippedTests --logHeapUsage -s`),
+  valued: set(`--reporter --reporters --maxWorkers --minWorkers -w --workers --workspace --pool --environment --env --project --dir --root --rootDir --config -c --timeout
+    --testTimeout --hookTimeout --retry --retries -j --jobs --shard --max-warnings --ext --format -f --seed --exclude --maxConcurrency --selectProjects`),
+  pattern: set("-t --testNamePattern --testPathPattern --testPathPatterns --testPathIgnorePatterns --grep -g --fgrep"),
+};
+const NODE = {
+  alone: set("--test --test-only --test-force-exit --experimental-strip-types --experimental-test-coverage --experimental-test-module-mocks --no-warnings"),
+  valued: set("--test-reporter --test-concurrency --test-timeout --test-shard"), pattern: set("--test-name-pattern --test-skip-pattern"),
+};
+const TSC = { alone: set("--noEmit --pretty --skipLibCheck --strict --listFiles --diagnostics --extendedDiagnostics --showConfig --version -v"), valued: set("-p --project"), pattern: set("") };
+const GO = { alone: set("-v -race -short -failfast -cover -json"), valued: set("-count -timeout -tags -p -parallel -cpu -shuffle"), pattern: set("-run -skip") };
+const CARGO = {
+  alone: set(`-v -vv -q --verbose --quiet --release --workspace --all --all-features --no-default-features --lib --bins --tests --examples --all-targets --doc --no-fail-fast
+    --no-run --locked --offline --frozen --nocapture --exact --ignored --include-ignored --show-output`),
+  valued: set("--features -F -p --package --test --bin --example --message-format -j --jobs --test-threads"), pattern: set("--skip"),
+};
+const PYTEST = {
+  alone: set("--lf --ff --last-failed --failed-first --co --collect-only --no-header --no-summary --disable-warnings --showlocals --exitfirst --verbose --quiet --strict-markers --no-cov --cov"),
+  valued: set("--tb --maxfail -n --durations -r --color --ignore --import-mode"), pattern: set("-k -m --deselect"), together: /^-([vqxsl]+|r[A-Za-z]+|n\d+)$/,
+};
+/** The arguments that can name a path, when every option is on the program's list; null when one is not. */
+function pathsIn(args, list) {
+  const out = [];
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (!a.startsWith("-") || a === "-" || a === "--") { out.push(a); continue; }
+    const eq = a.indexOf("="), name = eq < 0 ? a : a.slice(0, eq), pattern = list.pattern.has(name);
+    if (pattern || list.valued.has(name)) {
+      if (eq < 0 && (args[i + 1] === undefined || args[i + 1].startsWith("-"))) return null;   // the option after it would be read as one
+      const value = eq < 0 ? args[++i] : a.slice(eq + 1);
+      if (!pattern) out.push(value);
+    } else if (!list.alone.has(name) && !list.together?.test(a)) return null;
   }
-  return q ? null : out;
+  return out;
+}
+/** Whether a long option is one of these, whole, with a value, or shortened as GNU tools and git allow (--outp=x). */
+const isLong = (a, names) => /^--\w/.test(a) && names.some((n) => n.startsWith(a.split("=")[0]));
+const short = (a, letters) => /^-[^-]/.test(a) && [...letters].some((l) => a.includes(l));
+
+/** A sed script that only prints, deletes from the output or substitutes: never w, W, e or a file of commands. */
+const SED_ADDRESS = String.raw`(?:\d+|\$|\/(?:[^\/\\\n]|\\.)*\/I?)`;
+const SED_STEP = String.raw`\s*(?:${SED_ADDRESS}(?:\s*,\s*(?:\+?${SED_ADDRESS}))?)?\s*!?\s*(?:[pdqPDNnGghHx=]|s([\/|#,])(?:(?!\1)[^\\\n]|\\.)*\1(?:(?!\1)[^\\\n]|\\.)*\1[gpIi\d]*)\s*`;
+function sedReads(args) {
+  const scripts = [], rest = [];
+  for (let i = 0; i < args.length; i++) {
+    if (/^-[nErsuz]+$/.test(args[i]) || ["--quiet", "--silent", "--regexp-extended"].includes(args[i])) continue;
+    if (/^-[nErsuz]*e$/.test(args[i])) { scripts.push(args[++i] ?? ""); continue; }
+    if (args[i].startsWith("-") && args[i] !== "-") return false;
+    rest.push(args[i]);
+  }
+  if (!scripts.length) scripts.push(rest.shift() ?? "");
+  return scripts.every((x) => {
+    for (let left = x; ;) {
+      const m = new RegExp(`^${SED_STEP}(;|\\n|$)`).exec(left);
+      if (!m) return false;
+      if (m[0].length >= left.length) return true;
+      left = left.slice(m[0].length);
+    }
+  });
 }
 
-function readsOnly(words, raw) {
-  const [name, ...args] = words;
-  const rest = args.join(" ");
-  if (!READERS.has(name.toLowerCase())) return false;
-  switch (name.toLowerCase()) {
-    case "find": return !/(^|\s)-(delete|exec|execdir|ok|okdir|fprint|fprint0|fprintf|fls)(\s|$)/.test(rest);
-    case "sort": return !/(^|\s)(-o|--output|--compress-program)/.test(rest);
-    case "tree": return !/(^|\s)-o/.test(rest);
-    case "rg": return !/(^|\s)--pre(=|\s|$)/.test(rest);
-    case "sed": return !/(^|\s)(-[a-zA-Z]*i|--in-place)/.test(rest) && !/[\s;'"}0-9$/]([wWe])(\s|$|['";}])/.test(raw);
+/** Whether one command only reads: false, or the arguments that must stay inside the project because it runs code there. */
+function readsOnly(name, args) {
+  switch (name) {
+    case "find": return !args.some((a) => /^-(delete|exec|execdir|ok|okdir|fprint|fprint0|fprintf|fls)$/.test(a)) && [];
+    case "sort": return !args.some((a) => short(a, "o") || isLong(a, ["--output", "--compress-program", "--files0-from"])) && [];
+    case "test": case "[": return !args.some((a) => a === "-v" || /\$\(|`/.test(a)) && [];   // bash works out a[$(x)] here
+    case "printf": return !args[0]?.startsWith("-v") && !args.slice(1).some((a) => /\$\(|`/.test(a)) && [];   // -v sets a variable, PATH included; zsh works out a[$(x)]
+    case "jq": return !args.some((a) => /\b(import|include)\b/.test(a)) && [];        // reads a file the command need not name plainly
+    case "tree": return !args.some((a) => short(a, "oR")) && [];
+    case "rg": return !args.some((a) => isLong(a, ["--pre", "--hostname-bin"])) && [];
+    case "file": return !args.some((a) => short(a, "C") || isLong(a, ["--compile"])) && [];
+    case "uniq": return args.filter((a, i) => !a.startsWith("-") && !["-f", "-s", "-w"].includes(args[i - 1])).length < 2 && [];   // a second file is written
+    case "sed": return sedReads(args) && [];
+    case "cd": return args.length < 2 && [];      // zsh: `cd old new` rewrites the path
     case "git": {
+      const at = [];
       let i = 0;
-      while (i < args.length && args[i].startsWith("-")) { if (args[i] === "-c" || /^--(git-dir|work-tree|exec-path|config-env)/.test(args[i])) return false; i += args[i] === "-C" ? 2 : 1; }
+      for (; args[i]?.startsWith("-"); i++) { if (args[i] === "-C") at.push(args[++i] ?? ""); else if (!["--no-pager", "--no-optional-locks"].includes(args[i])) return false; }
       const sub = args[i], more = args.slice(i + 1);
-      if (!GIT_READS.has(sub) || /--output|--ext-diff|--exec|--open-files-in-pager|--textconv/.test(rest)) return false;
-      if (sub === "grep" && more.some((a) => /^-[a-zA-Z]*O/.test(a))) return false;   // -O opens the matches in a program
-      if (sub === "branch") return more.every((a) => ["-a", "-r", "-v", "-vv", "--list", "--all", "--remotes", "--show-current"].includes(a));
-      if (sub === "tag") return more.every((a) => ["-l", "--list"].includes(a));
-      if (sub === "remote") return more.every((a) => a === "-v");
-      if (sub === "stash") return ["list", "show"].includes(more[0]);
-      if (sub === "config") return ["--get", "--list", "-l", "--get-all"].includes(more[0]);
-      return true;
+      if (!GIT_READS.has(sub)) return false;
+      if (more.some((a) => a !== "--text" && isLong(a, ["--output", "--ext-diff", "--exec", "--open-files-in-pager", "--textconv", "--filters"]))) return false;
+      if (sub === "grep" && more.some((a) => short(a, "O"))) return false;            // -O opens the matches in a program
+      if (sub === "branch" && !more.every((a) => ["-a", "-r", "-v", "-vv", "--list", "--all", "--remotes", "--show-current"].includes(a))) return false;
+      if (sub === "tag" && !more.every((a) => ["-l", "--list"].includes(a))) return false;
+      if (sub === "remote" && !more.every((a) => a === "-v")) return false;
+      if (sub === "stash" && !["list", "show"].includes(more[0])) return false;
+      if (sub === "config" && !["--get", "--list", "-l", "--get-all"].includes(more[0])) return false;
+      return at;
     }
     case "npm": case "pnpm": case "yarn": case "bun": {
-      const ok = args[0] === "test" || args[0] === "t" || (args[0] === "run" && /^test(:[\w-]+)?$/.test(args[1] ?? ""));
-      return ok && !WRITE_FLAGS.test(rest);
+      const n = args[0] === "test" || args[0] === "t" ? 1 : args[0] === "run" && /^test(:[\w-]+)?$/.test(args[1] ?? "") ? 2 : 0;
+      return n > 0 && !args.some((a) => a.includes("{")) && (pathsIn(args.slice(n), JS) ?? false);
     }
     case "npx": {
-      const tool = args[0], tail = args.slice(1).join(" ");
-      if (WRITE_FLAGS.test(tail)) return false;
-      if (tool === "vitest" || tool === "jest" || tool === "mocha") return true;
-      if (tool === "tsc") return /(^|\s)--noEmit(\s|$)/.test(tail);
-      if (tool === "eslint") return true;
-      if (tool === "playwright") return args[1] === "test";
-      return false;
+      const tool = args[0], more = args.slice(1);
+      if (more.some((a) => a.includes("{"))) return false;                            // settings written out on the command line
+      if (tool === "tsc") return more.includes("--noEmit") && !more.some((a, i) => a.startsWith("@") || (a === "--noEmit" && /^false$/i.test(more[i + 1] ?? ""))) && (pathsIn(more, TSC) ?? false);
+      if (tool === "playwright") return more[0] === "test" && (pathsIn(more.slice(1), JS) ?? false);
+      return ["vitest", "jest", "mocha", "eslint"].includes(tool) && (pathsIn(more, JS) ?? false);
     }
-    case "python": case "python3": return args[0] === "-m" && args[1] === "pytest" && !WRITE_FLAGS.test(rest);
-    case "go": return ["test", "vet"].includes(args[0]);
-    case "cargo": return ["test", "check"].includes(args[0]);
-    case "node": return args[0] === "--test";
-    case "pytest": return !WRITE_FLAGS.test(rest);
+    case "python": case "python3": return args[0] === "-m" && args[1] === "pytest" && (pathsIn(args.slice(2), PYTEST) ?? false);
+    case "pytest": return pathsIn(args, PYTEST) ?? false;
+    case "go": return ["test", "vet"].includes(args[0]) && (pathsIn(args.slice(1).map((a) => a.replace(/^--(?=\w)/, "-")), GO) ?? false);
+    case "cargo": return ["test", "check"].includes(args[0]) && (pathsIn(args.slice(1), CARGO) ?? false);
+    case "node": return args[0] === "--test" && (pathsIn(args, NODE) ?? false);
     case "gh": {
       // GitHub's CLI, reading only: pull requests, issues, runs and the repository, never `gh api` (it can write)
       const reads = { pr: ["list", "view", "status", "diff", "checks"], issue: ["list", "view", "status"], run: ["list", "view", "watch"], repo: ["view"], release: ["list", "view"] };
-      return (reads[args[0]] ?? []).includes(args[1]);
+      return Object.hasOwn(reads, args[0] ?? "") && reads[args[0]].includes(args[1]) && [];
     }
-    default: return true;
+    default: return [];
   }
 }
 
-/**
- * Whether a path a command names stays inside the project. Only checked for the programs that run code (the test runners
- * and git, whose settings can name a program) and for `cd`: anything else on the list only reads, wherever it points.
- */
-const RUNS_CODE = new Set(["git", "npm", "pnpm", "yarn", "bun", "npx", "pytest", "python", "python3", "go", "cargo", "node"]);
-const looksLikePath = (a) => a.includes("/") || a.startsWith("~") || a.startsWith("..") || a === ".";
-function staysInside(words, at, projectDir) {
-  const inside = (p) => { const r = relative(projectDir, resolve(at, p.startsWith("~") ? join(homedir(), p.slice(1)) : p)); return r === "" || (r !== ".." && !r.startsWith("../") && !isAbsolute(r)); };
-  for (const w of words.slice(1)) {
-    const value = w.startsWith("-") && w.includes("=") ? w.slice(w.indexOf("=") + 1) : w;
-    if (looksLikePath(value) && !inside(value)) return false;
-  }
-  return true;
-}
+const inFolder = (dir, p) => { const r = relative(dir, p); return r === "" || (r !== ".." && !r.startsWith("../") && !isAbsolute(r)); };
+const tilde = (p, home) => (p === "~" ? home : p.startsWith("~/") ? join(home, p.slice(2)) : p);
+/** The paths an argument can hold: itself, what follows `=`, `:` or `,` in it, and what is stuck to a short option (-c/tmp/x). */
+const pieces = (a) => [...new Set([a, ...a.split(/[=,:\s"'{}]+/)].flatMap((x) => (/^-[A-Za-z]./.test(x) ? [x, x.slice(2)] : [x])).filter(Boolean))];
 
 /**
- * `ctx` ({ cwd, projectDir }) also keeps it to the project: the command must start inside it, every `cd` must stay inside
- * it, and a program that runs code must not be pointed at a file outside it. Without `ctx` only the command is judged.
+ * `ctx` ({ cwd, projectDir, powershell }) also keeps it to the project: the command must start inside it, every `cd` must
+ * stay inside it, and a program that runs code must not be pointed at a file outside it. A `cd` may fail, or last only
+ * inside its brackets, so what follows is judged from every folder it could be in. Without `ctx` only the command is judged.
  */
 export function isReadOnly(command, ctx) {
-  const raw = String(command ?? "");
-  if (!raw.trim() || /`|\$\(/.test(raw)) return false;               // a command inside the command
-  let c = unquote(raw);
-  if (c === null) return false;
-  c = c.replace(/&>\s*\/dev\/null|\d?>>?\s*\/dev\/null|\d?>&\d/g, " ");    // throwing output away writes nothing
-  if (/>|<<|<\(/.test(c)) return false;                                  // a redirect writes a file
-  const parts = c.split(/&&|\|\||[;|&\n]/).map((x) => x.trim()).filter(Boolean);
-  if (!parts.length) return false;
-  const projectDir = ctx?.projectDir ? resolve(ctx.projectDir) : null;
-  let at = projectDir ? resolve(projectDir, ctx.cwd || projectDir) : null;
-  if (projectDir && !staysInside(["cd", at], projectDir, projectDir)) return false;    // started outside the project
-  return parts.every((part) => {
-    const words = part.replace(/^[({!\s]+|[)}\s]+$/g, "").split(/\s+/).filter(Boolean);
-    while (words.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[0])) { if (!SAFE_ENV.has(words[0].split("=")[0])) return false; words.shift(); }
-    if (!words.length) return false;
-    if (words[0].includes("/") || /['"]/.test(words[0])) return false;   // a program by path, or a quoted name
-    if (!readsOnly(words, raw)) return false;
+  const projectDir = ctx?.projectDir ? resolve(ctx.projectDir) : null, start = projectDir ? resolve(projectDir, ctx.cwd || projectDir) : null;
+  const home = homedir(), p = readShell(command, { home, cwd: start, powershell: ctx?.powershell });
+  if (!p.sure || !p.commands.length) return false;
+  if (projectDir && !inFolder(projectDir, start)) return false;                       // started outside the project
+  const at = new Set(projectDir ? [start] : []);
+  const inside = (path) => [...at].every((from) => inFolder(projectDir, resolve(from, tilde(path, home))));
+  return p.commands.every((all) => {
+    const { settings, words } = split(all);
+    if (settings.some((x) => x.vars || !SAFE_ENV.has(x.text.slice(0, x.text.indexOf("="))))) return false;
+    const [program, ...rest] = words;
+    if (!program || program.vars || program.glob && program.text !== "[" || program.text.includes("/")) return false;   // a program by path, or not known
+    const name = program.text.toLowerCase(), args = rest.map((x) => x.text);
+    if (!READERS.has(name) || (!PRINTS.has(name) && rest.some((x) => x.vars))) return false;
+    const paths = readsOnly(name, args);
+    if (!paths) return false;
     if (!projectDir) return true;
-    const name = words[0].toLowerCase();
     if (name === "cd") {
-      const to = words[1] ?? "~";
-      if (to === "-" || !staysInside(["cd", to], at, projectDir)) return false;
-      at = resolve(at, to.startsWith("~") ? join(homedir(), to.slice(1)) : to);
-      return true;
+      const to = args[0] ?? home;
+      if (to === "-" || rest[0]?.glob || !inside(to)) return false;
+      for (const from of [...at]) at.add(resolve(from, to));
+      return at.size <= MOST_FOLDERS;
     }
-    return !RUNS_CODE.has(name) || staysInside(words, at, projectDir);
+    return paths.every((a) => !/(^|[=,])(data|file|blob|https?):/i.test(a) && pieces(a).every(inside) && !(/[*?[]/.test(a) && a.includes("..")));
   });
+}
+
+/** How many folders a command's `cd`s may lead to before it is no longer followed: the hook has five seconds. */
+const MOST_FOLDERS = 64;
+/** A longer command is not read at all before approval: no plain read is this long, and reading it could outlast the hook. */
+const LONGEST_READ = 10_000;
+
+/** Programs that read the contents of every file under a folder, or copy them where they can be read. */
+const SWEEPS = { grep: /^-[^-]*[rR]|recurs/, egrep: /^-[^-]*[rR]|recurs/, fgrep: /^-[^-]*[rR]|recurs/, zgrep: /^-[^-]*[rR]|recurs/, diff: /^-[^-]*r|recurs/, cp: /^-[^-]*[rRa]|recurs|archive/, git: /^--no-i/, rg: null, ag: null, ack: null, ugrep: null, tar: null, zip: null, rsync: null, ditto: null };
+const SEARCHES = new Set(["grep", "egrep", "fgrep", "zgrep", "rg", "ag", "ack", "ugrep"]);
+const SHELLS = new Set(["sh", "bash", "zsh", "dash", "eval"]);
+
+/** A name against a wildcard (`[ab]` counts as any one character), in steps that cannot run away however many * it holds. */
+function matches(glob, name) {
+  const parts = glob.match(/\[[^\]]+\]|[^]/g) ?? [];
+  let row = new Set([0]);
+  for (const part of parts) {
+    const next = new Set();
+    for (const i of row) {
+      if (part === "*") for (let j = i; j <= name.length; j++) next.add(j);
+      else if (i < name.length && (part === "?" || part.length > 1 || part === name[i])) next.add(i + 1);
+    }
+    if (!next.size) return false;
+    row = next;
+  }
+  return row.has(name.length);
+}
+
+/** Whether a path, which may hold wildcards, names this file or something in it ("in"), or a folder above it ("above"). */
+function reaches(path, key) {
+  const a = path.split("/").filter(Boolean), b = key.split("/").filter(Boolean);
+  for (let i = 0; i < a.length && i < b.length; i++) {
+    if (a[i] === "**") return "in";
+    if (b[i].startsWith(".") && !a[i].startsWith(".")) return null;                   // a wildcard does not match a hidden name
+    if (!matches(a[i].toLowerCase(), b[i].toLowerCase())) return null;
+  }
+  return a.length >= b.length ? "in" : "above";
+}
+
+/**
+ * Whether a shell command reaches the files that hold agent keys without naming them: through a wildcard
+ * (`cat ~/.opt*`), or by searching or copying a folder they are in (`grep -r osa_live_ ~`). Like namesProtected it reads
+ * the command's text: before approval that is all that can run, after it a script can still get past.
+ */
+export function commandReadsKeys(command, cwd, projectDir, { home = HOME, userHome = homedir(), powershell = false, nested = 0 } = {}) {
+  const start = resolve(projectDir, cwd || projectDir), at = new Set([start]);
+  const keys = [home, join(userHome, ".claude.json")];
+  for (const all of readShell(command, { home: userHome, cwd: start, powershell }).commands) {
+    const parts = split(all), words = parts.words.map((x) => x.text), fed = parts.inputs.map((x) => x.text);
+    const name = basename(words[0] ?? "").toLowerCase(), args = words.slice(1);
+    if (nested < 3 && (words.some((x) => SHELLS.has(basename(x))) || words.some((x) => x.includes("$(") || x.includes("`")))
+      && words.some((x) => /\s/.test(x) && commandReadsKeys(x.replace(/\$\(|`/g, ";"), cwd, projectDir, { home, userHome, powershell, nested: nested + 1 }))) return true;
+    if (name === "cd") {
+      const next = [...at].map((from) => resolve(from, tilde(args[0] ?? userHome, userHome)));
+      if (at.size > MOST_FOLDERS) at.clear();      // too many to follow: only where it would be now
+      for (const x of next.slice(-MOST_FOLDERS)) at.add(x);
+      continue;
+    }
+    const sweeps = Object.hasOwn(SWEEPS, name) && (!SWEEPS[name] || args.some((a) => SWEEPS[name].test(a)));
+    let skip = SEARCHES.has(name) && !args.some((a) => /^-[^-]*[ef]|^--(r|f)/.test(a) && !/^--recurs/.test(a));   // the first word is what it looks for
+    const paths = args.filter((a) => a.startsWith("-") || !skip || (skip = false)).concat(fed).flatMap(pieces);
+    for (const from of at) for (const path of sweeps && (name === "git" || SEARCHES.has(name)) ? [...paths, "."] : paths) for (const key of keys) {
+      const r = reaches(resolve(from, tilde(path, userHome)), key);
+      if (r === "in" || (r === "above" && sweeps)) return true;
+    }
+  }
+  return false;
 }
 /** Outside the project, before approval, an agent may still write where nothing runs by itself. */
 export function freeOutside(tool, input, cwd, projectDir, userHome = homedir(), temp = tmpdir()) {
@@ -306,7 +527,8 @@ export function readsKeys(tool, input, cwd, projectDir, home = HOME, userHome = 
   if (fields.some((f) => /\.optiseed|\.claude\.json/i.test(f.replace(/\\/g, "/")))) return true;
   const expand = (p) => (p === "~" ? userHome : p.startsWith("~/") ? join(userHome, p.slice(2)) : p);
   const keys = [home, join(userHome, ".claude.json")];
-  const inside = (a, k) => { const r = relative(k, a); return r === "" || (!r.startsWith("..") && !isAbsolute(r)); };
+  const inside = (a, k) => { const r = relative(k.toLowerCase(), a.toLowerCase());   // on a Mac, /users is /Users
+    return r === "" || (!r.startsWith("..") && !isAbsolute(r)); };
   const raw = tool === "Read" ? input?.file_path : input?.path;
   const abs = resolve(cwd || projectDir, expand(typeof raw === "string" && raw ? raw : "."));
   if (keys.some((k) => inside(abs, k))) return true;
@@ -324,11 +546,13 @@ export function decideStep(input, state, projectDir, now = Date.now(), home = HO
   if (!edit && !command) return null;
   const open = openActions(state, now);
   const at = new Date(now).toISOString();
+  if (command && state && !open.length && String(input?.tool_input?.command ?? "").length > LONGEST_READ) return { step: { tool, target: programsOf(input.tool_input.command), decision: "stopped", at, action: null }, output: decide("deny", COMMAND_STOP_REASON) };
   if (command && namesProtected(input?.tool_input?.command)) return { step: { tool, target: programsOf(input?.tool_input?.command), decision: "stopped", at, action: null }, output: decide("deny", COMMAND_PROTECTED_REASON) };
+  if (command && commandReadsKeys(input?.tool_input?.command, input?.cwd, projectDir, { home, powershell: tool === "PowerShell" })) return { step: { tool, target: programsOf(input?.tool_input?.command), decision: "stopped", at, action: null }, output: decide("deny", READ_PROTECTED_REASON) };
   if (command && reviewsPullRequest(input?.tool_input?.command)) return { step: { tool, target: programsOf(input?.tool_input?.command), decision: "stopped", at, action: null }, output: decide("deny", REVIEW_REASON) };
   if (command) {
     const programs = programsOf(input?.tool_input?.command);
-    if (!state || open.length || isReadOnly(input?.tool_input?.command, { cwd: input?.cwd, projectDir })) return { step: { tool, target: programs, decision: "prompt", at, action: open[0]?.id ?? null }, output: null };
+    if (!state || open.length || isReadOnly(input?.tool_input?.command, { cwd: input?.cwd, projectDir, powershell: tool === "PowerShell" })) return { step: { tool, target: programs, decision: "prompt", at, action: open[0]?.id ?? null }, output: null };
     return { step: { tool, target: programs, decision: "stopped", at, action: null }, output: decide("deny", COMMAND_STOP_REASON) };
   }
   const target = targetOf(tool, input?.tool_input, input?.cwd, projectDir);
@@ -447,7 +671,7 @@ async function preToolUse() {
   const wouldStopEdit = target && !isProtected(tool, input.tool_input, input.cwd, projectDir) && (target === OUTSIDE
     ? state && !openActions(state).length && !freeOutside(tool, input.tool_input, input.cwd, projectDir)
     : !openActions(state).some((o) => inScope(target, o.scope)));
-  const wouldStopCommand = command != null && state && !namesProtected(command) && !openActions(state).length && !isReadOnly(command, { cwd: input.cwd, projectDir });
+  const wouldStopCommand = command != null && state && !namesProtected(command) && !openActions(state).length && !isReadOnly(command, { cwd: input.cwd, projectDir, powershell: tool === "PowerShell" });
   if (wouldStopEdit || wouldStopCommand) {
     state = await fetchState(setup, 2000).catch(() => state);
   }
