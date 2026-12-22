@@ -46,6 +46,7 @@ network to let work through.
 | An edit to the hook's own files or to Claude Code's settings | Always stopped: a person changes those |
 | A command that names those files, the `.claude` folder, or `disableAllHooks` | Stopped |
 | A command that reviews a pull request: `gh pr review`, or a review written through GitHub's API (`gh api`, `curl`) | Always stopped, at every level: the agent runs under its person's GitHub login, so its approval would count as theirs. Reviews are for people. Reading reviews still works |
+| A command that merges a pull request (`gh pr merge`, or a merge through GitHub's API) or pushes to the main branch, while the agent has work a person has not reviewed | Stopped. Work can start before a person has looked at it; it does not go in before. The main branch is `main`, `master`, or what `origin` calls it, and a push whose branch the hook cannot be sure of counts |
 | A read, search or command that reaches the files holding agent keys (`~/.optiseed`, `~/.claude.json`), by name, through a wildcard, or by searching or copying a folder they are in (`grep -r … ~`) | Stopped: with another agent's key, an agent could act under that agent's record |
 | A command that could change files, while no action is approved | Stopped. Before approval only plainly read-only commands run: `ls`, `cat`, `grep`, `git status`, `diff` and `log`, `gh pr view` and `list`, the test runners, and the like, with options known to be harmless, no redirect to a file and no command inside a command. The command is judged as the shell will read it, with quotes, backslashes, `~` and `$HOME` resolved; anything the hook cannot be sure of, or longer than 10,000 characters, is stopped. Test runners and `git` run only on the project: pointed at a file outside it, or after a `cd` out of it, they are stopped too. Claude Code's own approval, auto mode included, is not Optiseed's |
 | An edit outside the project, while no action is approved | Stopped (a file such as `~/.gitconfig` or `~/.npmrc` can make a read-only command run a program), except in the system's temporary folder and Claude Code's own notes (`~/.claude/projects`, `~/.claude/plans`) |
@@ -56,7 +57,11 @@ Scopes are paths relative to the repository: `*` stays within a folder, `**` cro
 what is inside it (`src/auth/**`, `package.json`). An approved action covers edits for 24 hours, while its pull request
 is open and before its outcome is recorded.
 
-Before stopping an edit, the hook asks the server once more (for at most two seconds) in case an action was approved
+Work starts in one of two ways: a person approves the plan, or, for ordinary code work in a repository where GitHub
+requires the Optiseed check, it starts at once and a person reviews the pull request. Either way the plan is then open,
+and *approved* in the table above means both.
+
+Before stopping an edit or a merge, the hook asks the server once more (for at most two seconds) in case an action was approved
 moments ago.
 
 ## What it sends
@@ -72,13 +77,14 @@ A report is what the agent did, never whether it worked: outcomes come only from
 
 ## What it does not cover
 
-- **Other tools.** It is a Claude Code hook. Codex, Cursor and cloud agents are measured by Optiseed after the fact,
+- **Other tools.** It is a Claude Code hook. Codex, Grok Build and cloud agents are measured by Optiseed after the fact,
   not stopped before.
 - **A determined agent with a shell.** The command checks read the command's text. Before approval only plain reads run, so
   that is enough; once an action is approved, a script that builds a path can get past the key-files check, the
-  protected-files check or the review check, and a command is not checked against the action's scope. Two things catch
-  that afterwards: Optiseed shows a hook that goes quiet, and its check on GitHub compares what a pull request changed
-  with its action's scope.
+  protected-files check, the review check or the merge check, and a command is not checked against the action's scope.
+  The merge check does not see tools other than the shell. What holds a merge back for certain is making the Optiseed
+  check required in GitHub's branch rules, for admins too. Two things catch the rest afterwards: Optiseed shows a hook
+  that goes quiet, and its check on GitHub compares what a pull request changed with its action's scope.
 - **Your own permission settings.** It never approves a command; it only stops what it must and passes edits that an
   approved plan covers.
 

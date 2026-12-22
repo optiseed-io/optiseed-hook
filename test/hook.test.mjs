@@ -1,9 +1,9 @@
 import { describe, test } from "node:test";
 import assert from "node:assert/strict";
 import { homedir, tmpdir } from "node:os";
-import { chmodSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { connectMcp, mcpEntry, freeOutside, OUTSIDE_STOP_REASON, safeServer, COMMAND_PROTECTED_REASON, COMMAND_STOP_REASON, decideStep, isReadOnly, READ_PROTECTED_REASON, readsKeys, globToRegex, inScope, MATCHER, namesProtected, openActions, PROTECTED_REASON, programsOf, REVIEW_REASON, reviewsPullRequest, STOP_REASON, targetOf, readShell, commandReadsKeys } from "../optiseed-hook.mjs";
+import { connectMcp, mcpEntry, freeOutside, OUTSIDE_STOP_REASON, safeServer, COMMAND_PROTECTED_REASON, COMMAND_STOP_REASON, decideStep, isReadOnly, READ_PROTECTED_REASON, readsKeys, globToRegex, inScope, MATCHER, namesProtected, openActions, PROTECTED_REASON, programsOf, REVIEW_REASON, reviewsPullRequest, STOP_REASON, targetOf, readShell, commandReadsKeys, gitAt, MERGE_REASON, mergesWork } from "../optiseed-hook.mjs";
 
 // What the hook decides, offline: edits need an approved action; inside its scope they go ahead without a prompt;
 // the hook's own files are never the agent's to change; anything it cannot judge is left to Claude Code's prompts.
@@ -123,6 +123,52 @@ describe("an agent never reviews a pull request", () => {
       assert.equal(reason(d), REVIEW_REASON);
     }
     assert.equal(decideStep(bash("gh pr view 12"), fresh, PROJECT, NOW, HOME).output, null);
+  });
+});
+
+describe("work nobody has reviewed is not merged by the agent", () => {
+  const on = (branch, main = "main") => ({ repo: () => ({ branch, main }) });
+  const early = { ...fresh, open: [{ ...login, unreviewed: true }] };
+  test("merges are recognised, however they are sent", () => {
+    for (const c of ["gh pr merge 12", "gh pr merge --squash --admin", "gh -R acme/app pr merge 3 --auto", "npm test && gh pr \"merge\" 7", "gh api -X PUT repos/acme/app/pulls/12/merge",
+      "gh api repos/acme/app/merges -f base=main -f head=fix", "curl -X PUT https://api.github.com/repos/acme/app/pulls/12/merge", "gh api -X PATCH repos/acme/app/git/refs/heads/main -f sha=abc",
+      "gh api graphql -f query='mutation { mergePullRequest(input: {pullRequestId: \"x\"}) { clientMutationId } }'", "bash -c 'gh pr merge 12'"]) assert.equal(mergesWork(c, on("fix")), true, c);
+    for (const c of ["gh pr create --fill", "gh pr view 12", "gh api repos/acme/app/pulls/12/merge", "git merge main", "git log --merges", "npm run merge"]) assert.equal(mergesWork(c, on("fix")), false, c);
+  });
+  test("a push counts when it reaches the main branch, or might", () => {
+    for (const c of ["git push origin main", "git push origin HEAD:main", "git push origin +fix:refs/heads/master", "git push --all", "git push --mirror origin", "git push origin \"$B\"", "git -C . push origin main",
+      "git checkout main && git push", "git switch main; git push origin HEAD", "bash -c 'git push origin main'"]) assert.equal(mergesWork(c, on("fix")), true, c);
+    for (const c of ["git push", "git push -u origin fix", "git push origin HEAD", "git push origin main:fix", "git push --dry-run origin main", "git fetch origin main", "git commit -m 'push to main'"]) assert.equal(mergesWork(c, on("fix")), false, c);
+    for (const c of ["git push", "git push origin", "git push origin HEAD"]) for (const b of ["main", null]) assert.equal(mergesWork(c, on(b)), true, `${c} on ${b}`);
+    assert.equal(mergesWork("git checkout -b fix && git push -u origin HEAD", on("main")), false);
+    assert.equal(mergesWork("git push origin trunk", on("fix", "trunk")), true);
+    assert.equal(mergesWork("git push origin trunk", on("fix")), false);
+  });
+  test("stopped only while the agent has work nobody reviewed", () => {
+    for (const c of ["gh pr merge 12", "git push origin main"]) {
+      const d = decideStep(bash(c), early, PROJECT, NOW, HOME);
+      assert.equal(d.step.decision, "stopped");
+      assert.equal(reason(d), MERGE_REASON);
+      assert.equal(decideStep(bash(c), fresh, PROJECT, NOW, HOME).output, null);
+      assert.equal(reason(decideStep(bash(c), none, PROJECT, NOW, HOME)), COMMAND_STOP_REASON);
+    }
+    assert.equal(reason(decideStep(bash("gh pr merge 12"), { ...early, open: [login, { ...login, id: "x", unreviewed: true }] }, PROJECT, NOW, HOME)), MERGE_REASON);
+    assert.equal(decideStep(bash("git push -u origin fix"), early, PROJECT, NOW, HOME).output, null);
+  });
+  test("its edits still go ahead inside the plan, and only there", () => {
+    const d = decideStep(edit("src/a.ts"), early, PROJECT, NOW, HOME);
+    assert.equal(d.step.decision, "go");
+    assert.match(reason(d), /inside the plan "Fix the login loop"/);
+    assert.equal(decideStep(edit("docs/a.md"), early, PROJECT, NOW, HOME).step.decision, "stopped");
+  });
+  test("the branch is read from the repository, a worktree's too", () => {
+    const dir = mkdtempSync(join(tmpdir(), "optiseed-git-")), put = (p, t) => { mkdirSync(join(dir, p, ".."), { recursive: true }); writeFileSync(join(dir, p), t); };
+    put("app/.git/HEAD", "ref: refs/heads/feat/x\n"); put("app/.git/refs/remotes/origin/HEAD", "ref: refs/remotes/origin/trunk\n"); put("app/src/a.ts", "");
+    put("app/.git/worktrees/w/HEAD", "ref: refs/heads/w\n"); put("app/.git/worktrees/w/commondir", "../..\n"); put("w/.git", `gitdir: ${join(dir, "app/.git/worktrees/w")}\n`);
+    put("loose/.git/HEAD", `${"a".repeat(40)}\n`);
+    assert.deepEqual(gitAt(join(dir, "app/src")), { branch: "feat/x", main: "trunk" });
+    assert.deepEqual(gitAt(join(dir, "w")), { branch: "w", main: "trunk" });
+    assert.deepEqual(gitAt(join(dir, "loose")), { branch: null, main: null });
   });
 });
 

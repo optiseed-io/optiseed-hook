@@ -24,6 +24,8 @@
  *     prompts; what a command changed is checked against the scope when the work reaches GitHub.
  *   - A command that reviews a pull request (`gh pr review`, or a review written through GitHub's API) is always
  *     stopped, at every level: an agent runs under its person's GitHub login, and reviews are for people.
+ *   - Work may start before a person has looked at it, and is reviewed before it merges. Until then a command that merges
+ *     a pull request (`gh pr merge`, or GitHub's API) or pushes to the main branch is stopped.
  *   - If anything is missing (not set up, no copy yet, the server unreachable), it stays out of the way: Claude Code's
  *     own prompts apply as if it were not there.
  *
@@ -115,10 +117,10 @@ export function isProtected(tool, input, cwd, projectDir, home = HOME) {
 }
 
 const decide = (decision, reason) => ({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: decision, permissionDecisionReason: reason } });
-export const STOP_REASON = "Optiseed: no approved action covers this edit. Propose it first with the optiseed MCP tool propose_action " +
+export const STOP_REASON = "Optiseed: no open action covers this edit. Propose it first with the optiseed MCP tool propose_action " +
   "(kind, title, expected result, and scope: the files or folders it may change). If it says to wait, wait until get_action shows it approved, then try the edit again.";
 export const PROTECTED_REASON = "Optiseed: this file controls the Optiseed hook or Claude Code's settings. Agents do not change it; ask a person.";
-export const scopeReason = (target, open) => `Optiseed: ${target} is outside the scope of your approved actions (` +
+export const scopeReason = (target, open) => `Optiseed: ${target} is outside the scope of your open actions (` +
   open.map((o) => `"${o.title}": ${o.scope?.length ? o.scope.join(", ") : "no files"}`).join("; ") +
   "). A scope cannot be widened: propose a new action whose scope covers it.";
 
@@ -161,6 +163,82 @@ function reviewsIt(c) {
 }
 export const REVIEW_REASON = "Optiseed: reviews are for people. You run under your person's GitHub login, so a review or approval from you would " +
   "count as theirs. Do not approve, request changes on or review a pull request; ask a person to review it.";
+
+/**
+ * Whether a shell command merges: `gh pr merge` (and with it auto-merge), a merge through GitHub's API (`gh api`, curl,
+ * GraphQL), or a `git push` that reaches a main branch. Stopped while any of the agent's open work has not been reviewed
+ * by a person. `repo` is what gitAt() read: the branch it is on and the repository's main branch. A push whose branch
+ * cannot be told for sure counts. GitHub's own branch rules are what hold a merge back for certain; this is the early stop.
+ */
+export function mergesWork(command, { cwd = null, projectDir = null, repo = gitAt } = {}) {
+  const { commands } = readShell(command, { cwd });
+  const asRead = commands.map((words) => words.map((w) => (/\s/.test(w.text) && !/mutation|pulls?\/|merge/i.test(w.text) ? "x" : w.text)).join(" "));
+  if ([String(command ?? "").replace(/\\/g, "/"), ...asRead].some(mergesIt)) return true;
+  let at = cwd || projectDir || process.cwd(), moved = null;     // moved: the branch an earlier command in the line switched to
+  for (const words of commands) {
+    const text = words.map((w) => w.text);
+    if (text[0] === "cd" && text[1]) { at = resolve(at, text[1]); moved = null; continue; }
+    if (/^(ba|z|da|k)?sh$/.test(basename(text[0] ?? "")) && text.slice(1).some((t) => /\s/.test(t) && mergesWork(t, { cwd: at, repo }))) return true;
+    const i = words.findIndex((w) => basename(w.text) === "git");
+    if (i < 0) continue;
+    if (pushesMain(words.slice(i + 1), at, (dir) => (moved ? { ...repo(dir), branch: moved } : repo(dir)))) return true;
+    moved = switchesTo(text.slice(i + 1)) ?? moved;
+  }
+  return false;
+}
+/** The branch `git checkout` or `git switch` goes to, or null for anything else. */
+function switchesTo(args) {
+  if (!["checkout", "switch"].includes(args[0])) return null;
+  const made = args.findIndex((a) => ["-b", "-B", "-c", "-C", "--create", "--orphan"].includes(a));
+  return (made > 0 ? args[made + 1] : args.slice(1).find((a) => !a.startsWith("-"))) ?? null;
+}
+function mergesIt(c) {
+  if (/(^|[\s;&|(/])gh\s+(?:-{1,2}\S+\s+(?:[^-\s]\S*\s+)?)*pr\s+merge(\s|$)/i.test(c)) return true;
+  if (/\b(mergePullRequest|enablePullRequestAutoMerge|enqueuePullRequest|mergeBranch)\b/i.test(c)) return true;
+  const writes = /(^|\s)(-X|--method|--request)(\s+|=)?['"]?(POST|PUT|PATCH)\b/i.test(c) || /(^|\s)(-f|-F|--field|--raw-field|--input|-d|--data\S*|--json)(\s|=|$)/.test(c);
+  return writes && (/pulls\/[^\s'"/]+\/merge\b/i.test(c) || /repos\/[^\s'"/]+\/[^\s'"/]+\/(merges\b|git\/refs\/heads\/(main|master)\b)/i.test(c));
+}
+/** Whether `git <words>` pushes to the main branch: named, as the branch it is on, or among all of them. */
+function pushesMain(words, at, repo) {
+  let i = 0;
+  for (; words[i]?.text.startsWith("-"); i++) {
+    if (words[i].text === "-C") at = resolve(at, words[++i]?.text ?? "");
+    else if (["-c", "--git-dir", "--work-tree", "--namespace"].includes(words[i].text)) i++;
+  }
+  if (words[i]?.text !== "push") return false;
+  const named = [];
+  let dry = false;
+  for (const w of words.slice(i + 1).filter((x, k, all) => !["-o", "--push-option", "--receive-pack", "--exec", "--repo"].includes(all[k - 1]?.text))) {
+    if (["--all", "--branches", "--mirror"].includes(w.text)) return true;
+    if (w.text === "--dry-run" || w.text === "-n") dry = true;
+    if (!w.text.startsWith("-")) named.push(w);
+  }
+  if (dry) return false;
+  const { branch, main } = repo(at), isMain = (b) => b === "main" || b === "master" || b === main;
+  const refs = named.slice(1);                                 // after the remote
+  if (!refs.length) return !branch || isMain(branch);          // the branch it is on; unknown counts
+  return refs.some((w) => {
+    if (w.glob || w.vars) return true;
+    const to = w.text.replace(/^\+/, "").split(":").pop().replace(/^refs\/heads\//, "");
+    return to === "HEAD" || to === "@" ? !branch || isMain(branch) : to === "" || isMain(to);
+  });
+}
+/** The branch a folder's repository is on, and its main branch as the remote named it, read from .git without running git. */
+export function gitAt(dir) {
+  const text = (p) => { try { return readFileSync(p, "utf8").trim(); } catch { return ""; } };
+  for (let d = resolve(dir); ; d = dirname(d)) {
+    const dot = join(d, ".git");
+    if (existsSync(dot)) {
+      const own = /^gitdir: (.+)$/m.exec(text(dot))?.[1], git = own ? resolve(d, own) : dot;      // a worktree keeps a file here
+      const shared = text(join(git, "commondir")), common = shared ? resolve(git, shared) : git;
+      return { branch: /^ref: refs\/heads\/(.+)$/.exec(text(join(git, "HEAD")))?.[1] ?? null, main: /^ref: refs\/remotes\/origin\/(.+)$/.exec(text(join(common, "refs", "remotes", "origin", "HEAD")))?.[1] ?? null };
+    }
+    if (dirname(d) === d) return { branch: null, main: null };
+  }
+}
+export const MERGE_REASON = "Optiseed: a person has not reviewed this work yet, so you do not merge it or push to the main branch. Open a pull request " +
+  "from a branch of its own, attach it with report_action, and ask your person to review it.";
+const waitsForReview = (open) => open.some((o) => o.unreviewed === true);
 
 /**
  * A shell command as the shell will see it: its simple commands, each a list of words with quotes, backslashes, ~, $HOME
@@ -550,6 +628,7 @@ export function decideStep(input, state, projectDir, now = Date.now(), home = HO
   if (command && namesProtected(input?.tool_input?.command)) return { step: { tool, target: programsOf(input?.tool_input?.command), decision: "stopped", at, action: null }, output: decide("deny", COMMAND_PROTECTED_REASON) };
   if (command && commandReadsKeys(input?.tool_input?.command, input?.cwd, projectDir, { home, powershell: tool === "PowerShell" })) return { step: { tool, target: programsOf(input?.tool_input?.command), decision: "stopped", at, action: null }, output: decide("deny", READ_PROTECTED_REASON) };
   if (command && reviewsPullRequest(input?.tool_input?.command)) return { step: { tool, target: programsOf(input?.tool_input?.command), decision: "stopped", at, action: null }, output: decide("deny", REVIEW_REASON) };
+  if (command && waitsForReview(open) && mergesWork(input?.tool_input?.command, { cwd: input?.cwd, projectDir })) return { step: { tool, target: programsOf(input?.tool_input?.command), decision: "stopped", at, action: null }, output: decide("deny", MERGE_REASON) };
   if (command) {
     const programs = programsOf(input?.tool_input?.command);
     if (!state || open.length || isReadOnly(input?.tool_input?.command, { cwd: input?.cwd, projectDir, powershell: tool === "PowerShell" })) return { step: { tool, target: programs, decision: "prompt", at, action: open[0]?.id ?? null }, output: null };
@@ -563,7 +642,7 @@ export function decideStep(input, state, projectDir, now = Date.now(), home = HO
     return { step: { tool, target, decision: "stopped", at, action: null }, output: decide("deny", OUTSIDE_STOP_REASON) };
   }
   const covering = target ? open.find((o) => inScope(target, o.scope)) : undefined;
-  if (covering) return { step: { tool, target, decision: "go", at, action: covering.id }, output: decide("allow", `Optiseed: inside the approved action "${covering.title}"`) };
+  if (covering) return { step: { tool, target, decision: "go", at, action: covering.id }, output: decide("allow", `Optiseed: inside the ${covering.unreviewed ? "plan" : "approved action"} "${covering.title}"`) };
   if (open.length) return { step: { tool, target, decision: "stopped", at, action: null }, output: decide("deny", scopeReason(target, open)) };
   return { step: { tool, target, decision: "stopped", at, action: null }, output: decide("deny", STOP_REASON) };
 }
@@ -672,7 +751,8 @@ async function preToolUse() {
     ? state && !openActions(state).length && !freeOutside(tool, input.tool_input, input.cwd, projectDir)
     : !openActions(state).some((o) => inScope(target, o.scope)));
   const wouldStopCommand = command != null && state && !namesProtected(command) && !openActions(state).length && !isReadOnly(command, { cwd: input.cwd, projectDir, powershell: tool === "PowerShell" });
-  if (wouldStopEdit || wouldStopCommand) {
+  const wouldStopMerge = command != null && waitsForReview(openActions(state)) && mergesWork(command, { cwd: input.cwd, projectDir });
+  if (wouldStopEdit || wouldStopCommand || wouldStopMerge) {
     state = await fetchState(setup, 2000).catch(() => state);
   }
   const r = decideStep(input, state, projectDir);
