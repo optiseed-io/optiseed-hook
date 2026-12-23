@@ -4,7 +4,7 @@
  * dependencies, Node 18 or later.
  *
  * Claude Code runs it before each file edit or command an agent makes (a PreToolUse hook). It decides on its own, from
- * a local copy of what Optiseed's server says, and never waits on the network to let work through:
+ * a local copy of what Optiseed's server says, and waits on the network (two seconds at most) only when that copy is over a minute old or would stop the work:
  *
  *   - An edit inside the project that no approved action's scope covers is stopped, and the agent is told to propose
  *     it first (each action names the files or folders it may change).
@@ -687,6 +687,7 @@ const stateFile = (id) => join(HOME, `state-${id}.json`);
 const queueFile = (id) => join(HOME, `queue-${id}.jsonl`);
 const lockFile = (id) => join(HOME, `sync-${id}.lock`);
 const sentFile = (id) => join(HOME, `sent-${id}`);
+const missedFile = (id) => join(HOME, `missed-${id}`);   // when the server last could not be reached before a change
 const SEND_EVERY = 10_000;
 const ageOf = (p) => { try { return Date.now() - statSync(p).mtimeMs; } catch { return Infinity; } };
 
@@ -746,17 +747,27 @@ async function preToolUse() {
   const id = idOf(setup.key);
   let state = readJson(stateFile(id));
   const every = (Number(state?.refresh_seconds) || 60) * 1000;
-  const stale = !state || Date.now() - (state.fetched_at || 0) >= every;
-  // Before stopping an edit, look once more: the agent may have just been approved. Only this path waits, briefly.
+  let stale = !state || Date.now() - (state.fetched_at || 0) >= every;
   const tool = String(input.tool_name ?? "");
   const target = EDIT_TOOLS.has(tool) ? targetOf(tool, input.tool_input, input.cwd, projectDir) : null;
   const command = COMMAND_TOOLS.has(tool) ? input.tool_input?.command : null;
+  const readOnly = command != null && isReadOnly(command, { cwd: input.cwd, projectDir, powershell: tool === "PowerShell" });
+  // Before a change on an old copy, get a new one: a person may have withdrawn the action or paused the agents while the
+  // agent sat still. It waits at most two seconds. When the server cannot be reached the old copy stands, its expiry
+  // included, and the wait is not repeated until the next refresh is due.
+  let asked = false;   // one wait per call: two could outlast the time Claude Code gives a hook
+  if (stale && (EDIT_TOOLS.has(tool) || (command != null && !readOnly)) && ageOf(missedFile(id)) >= every) {
+    asked = true;
+    try { state = await fetchState(setup, 2000); stale = false; }
+    catch { try { writeFileSync(missedFile(id), "", { mode: 0o600 }); } catch { /* it only waits again */ } }
+  }
+  // Before stopping an edit, look once more: the agent may have just been approved.
   const wouldStopEdit = target && !isProtected(tool, input.tool_input, input.cwd, projectDir) && (target === OUTSIDE
     ? state && !openActions(state).length && !freeOutside(tool, input.tool_input, input.cwd, projectDir)
     : !openActions(state).some((o) => inScope(target, o.scope)));
-  const wouldStopCommand = command != null && state && !namesProtected(command) && !openActions(state).length && !isReadOnly(command, { cwd: input.cwd, projectDir, powershell: tool === "PowerShell" });
+  const wouldStopCommand = command != null && state && !namesProtected(command) && !openActions(state).length && !readOnly;
   const wouldStopMerge = command != null && waitsForReview(openActions(state)) && mergesWork(command, { cwd: input.cwd, projectDir });
-  if (wouldStopEdit || wouldStopCommand || wouldStopMerge) {
+  if (!asked && (wouldStopEdit || wouldStopCommand || wouldStopMerge)) {
     state = await fetchState(setup, 2000).catch(() => state);
   }
   const r = decideStep(input, state, projectDir);

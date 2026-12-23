@@ -56,13 +56,15 @@ network to let work through.
 Scopes are paths relative to the repository: `*` stays within a folder, `**` crosses folders, and a folder covers
 what is inside it (`src/auth/**`, `package.json`). An approved action covers edits until it expires (24 hours, unless
 the person who approved it chose 4 hours, 3 days or 7 days), while its pull request is open, and until its outcome is
-recorded or a person withdraws it. A withdrawal reaches the hook within about a minute of the agent's next steps.
+recorded or a person withdraws it. A withdrawal
+stops new edits within a minute, however long the agent sat still: before a change, a copy older than that is refreshed
+first (for at most two seconds; if the server cannot be reached, the last copy stands until the action expires).
 
 Work starts in one of two ways: a person approves the plan, or, for ordinary code work in a repository where GitHub
 requires the Optiseed check, it starts at once and a person reviews the pull request. Either way the plan is then open,
 and *approved* in the table above means both.
 
-Before stopping an edit or a merge, the hook asks the server once more (for at most two seconds) in case an action was approved
+Before stopping an edit or a merge, the hook also asks the server once more (for at most two seconds) in case an action was approved
 moments ago.
 
 ## What it sends

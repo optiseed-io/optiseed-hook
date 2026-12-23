@@ -1,6 +1,10 @@
 import { describe, test } from "node:test";
 import assert from "node:assert/strict";
 import { homedir, tmpdir } from "node:os";
+import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
+import { createServer } from "node:http";
+import { fileURLToPath } from "node:url";
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { connectMcp, mcpEntry, freeOutside, OUTSIDE_STOP_REASON, safeServer, COMMAND_PROTECTED_REASON, COMMAND_STOP_REASON, decideStep, isReadOnly, READ_PROTECTED_REASON, readsKeys, globToRegex, inScope, MATCHER, namesProtected, openActions, PROTECTED_REASON, programsOf, REVIEW_REASON, reviewsPullRequest, STOP_REASON, targetOf, readShell, commandReadsKeys, gitAt, MERGE_REASON, mergesWork } from "../optiseed-hook.mjs";
@@ -345,5 +349,61 @@ describe("a command is judged as the shell will read it", () => {
     }
     assert.equal(decideStep(bash("cat " + "a ".repeat(6000)), none, PROJECT, NOW).step.decision, "stopped");
     assert.equal(decideStep(bash("cat " + "a ".repeat(6000)), fresh, PROJECT, NOW).output, null);
+  });
+});
+
+// The hook as Claude Code runs it: a process of its own, a copy on disk and a server, so what an old copy allows is
+// tested for real. HOOK_FILE points these at another version of the hook.
+const HOOK = process.env.HOOK_FILE || fileURLToPath(new URL("../optiseed-hook.mjs", import.meta.url));
+describe("an old copy of the approvals", () => {
+  const KEY = "test-key", ID = createHash("sha256").update(KEY).digest("hex").slice(0, 16);
+  const open = [{ ...login, decided_at: new Date(Date.now() - 3_600_000).toISOString(), expires_at: new Date(Date.now() + 3_600_000).toISOString() }];
+  const copy = (o = {}) => ({ v: 1, agent: "Builder", open_hours: 24, refresh_seconds: 60, open, ...o });
+  /** One call. `age`: how old the copy is, in seconds (null: there is none). `says`: the server's answer (null: it never answers). */
+  async function call(input, { age, says, home = mkdtempSync(join(tmpdir(), "hook-")), had = copy() }) {
+    let asked = 0;
+    const server = createServer((req, res) => {
+      if (req.method !== "GET") return void res.end("{}");
+      asked++;
+      if (says) res.end(JSON.stringify(says));
+    });
+    await new Promise((ok) => server.listen(0, "127.0.0.1", ok));
+    if (age !== null) writeFileSync(join(home, `state-${ID}.json`), JSON.stringify({ ...had, fetched_at: Date.now() - age * 1000 }));
+    writeFileSync(join(home, `sent-${ID}`), ""); writeFileSync(join(home, `sync-${ID}.lock`), "");   // no background sync: only this call is measured
+    const from = performance.now();
+    const out = await new Promise((ok) => {
+      const p = spawn(process.execPath, [HOOK], { env: { ...process.env, OPTISEED_HOME: home, OPTISEED_KEY: KEY, OPTISEED_URL: `http://127.0.0.1:${server.address().port}`, CLAUDE_PROJECT_DIR: PROJECT } });
+      let text = ""; p.stdout.on("data", (d) => { text += d; }); p.on("close", () => ok(text)); p.stdin.end(JSON.stringify(input));
+    });
+    const ms = performance.now() - from;
+    server.closeAllConnections(); server.close();
+    return { did: out ? JSON.parse(out).hookSpecificOutput.permissionDecision : "prompt", asked, ms, home };
+  }
+  const withdrawn = copy({ open: [] });
+
+  test("after a quiet spell, the first edit on a withdrawn action is stopped", async () => {
+    for (const age of [61, 600, 86_400]) { const r = await call(edit("src/a.ts"), { age, says: withdrawn }); assert.deepEqual([r.did, r.asked], ["deny", 1], `${age} s old`); }
+  });
+  test("so is the first command that could change something; one that only reads does not wait", async () => {
+    assert.deepEqual((({ did, asked }) => [did, asked])(await call(bash("npm run build"), { age: 600, says: withdrawn })), ["deny", 1]);
+    assert.deepEqual((({ did, asked }) => [did, asked])(await call(bash("git status"), { age: 600, says: withdrawn })), ["prompt", 0]);
+  });
+  test("an edit still approved goes ahead, asking once when the copy is old and not at all when it is fresh", async () => {
+    assert.deepEqual((({ did, asked }) => [did, asked])(await call(edit("src/a.ts"), { age: 600, says: copy() })), ["allow", 1]);
+    assert.deepEqual((({ did, asked }) => [did, asked])(await call(edit("src/a.ts"), { age: 5, says: withdrawn })), ["allow", 0]);
+  });
+  test("an edit approved a moment ago goes ahead on a fresh copy that does not know it yet", async () => {
+    assert.deepEqual((({ did, asked }) => [did, asked])(await call(edit("src/a.ts"), { age: 5, says: copy(), had: withdrawn })), ["allow", 1]);
+  });
+  test("with no copy at all, a withdrawn action is still stopped", async () => {
+    assert.equal((await call(edit("src/a.ts"), { age: null, says: withdrawn })).did, "deny");
+  });
+  test("when the server does not answer, the last copy stands, after one short wait and not again at once", async () => {
+    const first = await call(edit("src/a.ts"), { age: 600, says: null });
+    assert.deepEqual([first.did, first.asked], ["allow", 1]); assert.ok(first.ms < 4000, `${first.ms} ms`);
+    const next = await call(edit("src/a.ts"), { age: 600, says: null, home: first.home });
+    assert.deepEqual([next.did, next.asked], ["allow", 0]);
+    const over = await call(edit("src/a.ts"), { age: 600, says: null, had: copy({ open: [{ ...open[0], expires_at: new Date(Date.now() - 1000).toISOString() }] }) });
+    assert.deepEqual([over.did, over.asked], ["deny", 1]); assert.ok(over.ms < 4000, `${over.ms} ms`);   // one wait, not two
   });
 });
