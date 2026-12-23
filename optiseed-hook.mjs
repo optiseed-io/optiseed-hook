@@ -4,7 +4,8 @@
  * dependencies, Node 18 or later.
  *
  * Claude Code runs it before each file edit or command an agent makes (a PreToolUse hook). It decides on its own, from
- * a local copy of what Optiseed's server says, and waits on the network (two seconds at most) only when that copy is over a minute old or would stop the work:
+ * a local copy of what Optiseed's server says, and waits on the network (two seconds at most) only
+ * when that copy is over a minute old or would stop the work:
  *
  *   - An edit inside the project that no approved action's scope covers is stopped, and the agent is told to propose
  *     it first (each action names the files or folders it may change).
@@ -594,6 +595,8 @@ export function freeOutside(tool, input, cwd, projectDir, userHome = homedir(), 
 }
 export const OUTSIDE_STOP_REASON = "Optiseed: this edit is outside the project, and no action is approved yet. Before approval an agent writes only " +
   "in the project's approved scope, the system's temporary folder, or Claude Code's own notes. Propose the work first with the optiseed MCP tool propose_action.";
+export const REVOKED_REASON = "Optiseed: a person revoked this agent, so it may not change anything here. Stop work and tell the person. " +
+  "To carry on in this folder, a person connects another agent, or turns the hook off with: node ~/.optiseed/hook.mjs remove";
 export const COMMAND_STOP_REASON = "Optiseed: this command could change files, and no approved action covers it. Before an action is approved, " +
   "only read-only commands run (ls, cat, grep, git status, diff and log, the tests). To change anything, propose it first with the optiseed MCP " +
   "tool propose_action; once get_action shows it approved, run the command again.";
@@ -628,7 +631,8 @@ export function decideStep(input, state, projectDir, now = Date.now(), home = HO
   if (!edit && !command) return null;
   const open = openActions(state, now);
   const at = new Date(now).toISOString();
-  if (command && state && !open.length && String(input?.tool_input?.command ?? "").length > LONGEST_READ) return { step: { tool, target: programsOf(input.tool_input.command), decision: "stopped", at, action: null }, output: decide("deny", COMMAND_STOP_REASON) };
+  const stop = (reason) => decide("deny", state?.revoked ? REVOKED_REASON : reason);
+  if (command && state && !open.length && String(input?.tool_input?.command ?? "").length > LONGEST_READ) return { step: { tool, target: programsOf(input.tool_input.command), decision: "stopped", at, action: null }, output: stop(COMMAND_STOP_REASON) };
   if (command && namesProtected(input?.tool_input?.command)) return { step: { tool, target: programsOf(input?.tool_input?.command), decision: "stopped", at, action: null }, output: decide("deny", COMMAND_PROTECTED_REASON) };
   if (command && commandReadsKeys(input?.tool_input?.command, input?.cwd, projectDir, { home, powershell: tool === "PowerShell" })) return { step: { tool, target: programsOf(input?.tool_input?.command), decision: "stopped", at, action: null }, output: decide("deny", READ_PROTECTED_REASON) };
   if (command && reviewsPullRequest(input?.tool_input?.command)) return { step: { tool, target: programsOf(input?.tool_input?.command), decision: "stopped", at, action: null }, output: decide("deny", REVIEW_REASON) };
@@ -636,19 +640,19 @@ export function decideStep(input, state, projectDir, now = Date.now(), home = HO
   if (command) {
     const programs = programsOf(input?.tool_input?.command);
     if (!state || open.length || isReadOnly(input?.tool_input?.command, { cwd: input?.cwd, projectDir, powershell: tool === "PowerShell" })) return { step: { tool, target: programs, decision: "prompt", at, action: open[0]?.id ?? null }, output: null };
-    return { step: { tool, target: programs, decision: "stopped", at, action: null }, output: decide("deny", COMMAND_STOP_REASON) };
+    return { step: { tool, target: programs, decision: "stopped", at, action: null }, output: stop(COMMAND_STOP_REASON) };
   }
   const target = targetOf(tool, input?.tool_input, input?.cwd, projectDir);
   if (isProtected(tool, input?.tool_input, input?.cwd, projectDir, home)) return { step: { tool, target, decision: "stopped", at, action: null }, output: decide("deny", PROTECTED_REASON) };
   if (!state) return { step: { tool, target, decision: "prompt", at, action: null }, output: null };
   if (target === OUTSIDE) {
     if (open.length || freeOutside(tool, input?.tool_input, input?.cwd, projectDir)) return { step: { tool, target, decision: "prompt", at, action: null }, output: null };
-    return { step: { tool, target, decision: "stopped", at, action: null }, output: decide("deny", OUTSIDE_STOP_REASON) };
+    return { step: { tool, target, decision: "stopped", at, action: null }, output: stop(OUTSIDE_STOP_REASON) };
   }
   const covering = target ? open.find((o) => inScope(target, o.scope)) : undefined;
   if (covering) return { step: { tool, target, decision: "go", at, action: covering.id }, output: decide("allow", `Optiseed: inside the ${covering.unreviewed ? "plan" : "approved action"} "${covering.title}"`) };
   if (open.length) return { step: { tool, target, decision: "stopped", at, action: null }, output: decide("deny", scopeReason(target, open)) };
-  return { step: { tool, target, decision: "stopped", at, action: null }, output: decide("deny", STOP_REASON) };
+  return { step: { tool, target, decision: "stopped", at, action: null }, output: stop(STOP_REASON) };
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -693,8 +697,10 @@ const ageOf = (p) => { try { return Date.now() - statSync(p).mtimeMs; } catch { 
 
 async function fetchState(setup, ms) {
   const res = await fetch(`${setup.server}/api/hook`, { headers: { Authorization: `Bearer ${setup.key}`, "X-Optiseed-Hook": String(HOOK_VERSION) }, signal: AbortSignal.timeout(ms) });
-  if (!res.ok) throw new Error(`${res.status}`);
-  const state = await res.json();
+  // Only Optiseed saying so ends an agent's work: any other refusal or failure leaves the last copy standing.
+  const revoked = res.status === 401 && (await res.json().catch(() => null))?.revoked === true;
+  if (!res.ok && !revoked) throw new Error(`${res.status}`);
+  const state = revoked ? { v: HOOK_VERSION, open: [], refresh_seconds: 60, revoked: true } : await res.json();
   writePrivate(stateFile(idOf(setup.key)), { ...state, fetched_at: Date.now() });
   return state;
 }
@@ -814,7 +820,7 @@ async function init(given, server) {
   const installed = join(HOME, "hook.mjs");
   if (resolve(SELF) !== installed) copyFileSync(SELF, installed);
   let state;
-  try { state = await fetchState({ key, server }, 8000); } catch (e) {
+  try { state = await fetchState({ key, server }, 8000); if (state.revoked) throw new Error("401"); } catch (e) {
     console.error(String(e.message) === "401" ? "Optiseed refused that key: it is not valid, or was revoked." : `Optiseed could not be reached at ${server} (${e.message}).`);
     process.exit(1);
   }

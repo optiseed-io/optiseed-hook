@@ -7,7 +7,7 @@ import { createServer } from "node:http";
 import { fileURLToPath } from "node:url";
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { connectMcp, mcpEntry, freeOutside, OUTSIDE_STOP_REASON, safeServer, COMMAND_PROTECTED_REASON, COMMAND_STOP_REASON, decideStep, isReadOnly, READ_PROTECTED_REASON, readsKeys, globToRegex, inScope, MATCHER, namesProtected, openActions, PROTECTED_REASON, programsOf, REVIEW_REASON, reviewsPullRequest, STOP_REASON, targetOf, readShell, commandReadsKeys, gitAt, MERGE_REASON, mergesWork } from "../optiseed-hook.mjs";
+import { connectMcp, mcpEntry, freeOutside, OUTSIDE_STOP_REASON, safeServer, COMMAND_PROTECTED_REASON, REVOKED_REASON, COMMAND_STOP_REASON, decideStep, isReadOnly, READ_PROTECTED_REASON, readsKeys, globToRegex, inScope, MATCHER, namesProtected, openActions, PROTECTED_REASON, programsOf, REVIEW_REASON, reviewsPullRequest, STOP_REASON, targetOf, readShell, commandReadsKeys, gitAt, MERGE_REASON, mergesWork } from "../optiseed-hook.mjs";
 
 // What the hook decides, offline: edits need an approved action; inside its scope they go ahead without a prompt;
 // the hook's own files are never the agent's to change; anything it cannot judge is left to Claude Code's prompts.
@@ -360,12 +360,12 @@ describe("an old copy of the approvals", () => {
   const open = [{ ...login, decided_at: new Date(Date.now() - 3_600_000).toISOString(), expires_at: new Date(Date.now() + 3_600_000).toISOString() }];
   const copy = (o = {}) => ({ v: 1, agent: "Builder", open_hours: 24, refresh_seconds: 60, open, ...o });
   /** One call. `age`: how old the copy is, in seconds (null: there is none). `says`: the server's answer (null: it never answers). */
-  async function call(input, { age, says, home = mkdtempSync(join(tmpdir(), "hook-")), had = copy() }) {
+  async function call(input, { age, says, status = 200, home = mkdtempSync(join(tmpdir(), "hook-")), had = copy() }) {
     let asked = 0;
     const server = createServer((req, res) => {
       if (req.method !== "GET") return void res.end("{}");
       asked++;
-      if (says) res.end(JSON.stringify(says));
+      if (says) { res.statusCode = status; res.end(JSON.stringify(says)); }
     });
     await new Promise((ok) => server.listen(0, "127.0.0.1", ok));
     if (age !== null) writeFileSync(join(home, `state-${ID}.json`), JSON.stringify({ ...had, fetched_at: Date.now() - age * 1000 }));
@@ -377,7 +377,8 @@ describe("an old copy of the approvals", () => {
     });
     const ms = performance.now() - from;
     server.closeAllConnections(); server.close();
-    return { did: out ? JSON.parse(out).hookSpecificOutput.permissionDecision : "prompt", asked, ms, home };
+    const said = out ? JSON.parse(out).hookSpecificOutput : null;
+    return { did: said?.permissionDecision ?? "prompt", why: said?.permissionDecisionReason, asked, ms, home };
   }
   const withdrawn = copy({ open: [] });
 
@@ -405,5 +406,19 @@ describe("an old copy of the approvals", () => {
     assert.deepEqual([next.did, next.asked], ["allow", 0]);
     const over = await call(edit("src/a.ts"), { age: 600, says: null, had: copy({ open: [{ ...open[0], expires_at: new Date(Date.now() - 1000).toISOString() }] }) });
     assert.deepEqual([over.did, over.asked], ["deny", 1]); assert.ok(over.ms < 4000, `${over.ms} ms`);   // one wait, not two
+  });
+  test("a revoked agent is stopped, told why, and stays stopped when the server cannot be reached", async () => {
+    const no = { error: "revoked", revoked: true };
+    const r = await call(edit("src/a.ts"), { age: 600, says: no, status: 401 });
+    assert.deepEqual([r.did, r.why, r.asked], ["deny", REVOKED_REASON, 1]);
+    const kept = JSON.parse(readFileSync(join(r.home, `state-${ID}.json`), "utf8"));
+    assert.deepEqual([kept.open, kept.revoked], [[], true]);
+    assert.equal((await call(edit("src/a.ts"), { age: 600, says: null, had: kept })).did, "deny");
+    assert.equal((await call(bash("npm run build"), { age: 600, says: no, status: 401 })).why, REVOKED_REASON);
+    assert.equal((await call(bash("git status"), { age: 5, says: no, status: 401, had: kept })).did, "prompt");
+  });
+  test("any other refusal or failure is not a revocation: the last copy stands", async () => {
+    for (const [status, says] of [[401, { error: "no" }], [401, { revoked: "yes" }], [403, { revoked: true }], [503, { revoked: true }], [500, {}]])
+      assert.equal((await call(edit("src/a.ts"), { age: 600, says, status })).did, "allow", `${status} ${JSON.stringify(says)}`);
   });
 });
