@@ -36,6 +36,14 @@ describe("what the hook decides", () => {
     assert.equal(openActions(fresh, NOW).length, 1);
     assert.equal(openActions(fresh, Date.parse(login.decided_at) + (OPEN_HOURS + 1) * 3_600_000).length, 0);
   });
+  test("an approved action with an end of its own stops then, sooner or later than 24 hours", () => {
+    const hours = (n) => Date.parse(login.decided_at) + n * 3_600_000, until = (n) => ({ ...fresh, open: [{ ...login, expires_at: new Date(hours(n)).toISOString() }] });
+    assert.equal(openActions(until(4), hours(3)).length, 1);
+    assert.equal(openActions(until(4), hours(5)).length, 0);
+    assert.equal(openActions(until(72), hours(71)).length, 1);
+    assert.equal(openActions(until(72), hours(73)).length, 0);
+    assert.equal(openActions({ ...fresh, open: [{ ...login, expires_at: "soon" }] }, hours(25)).length, 0);   // unreadable: the 24 hours
+  });
   test("commands are left to Claude Code's own prompts, and only the programs are kept", () => {
     const r = decideStep(bash("API_KEY=secret123 curl -H 'Authorization: Bearer x' https://x && npm test"), fresh, PROJECT, NOW);
     assert.equal(r.output, null);

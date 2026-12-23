@@ -81,11 +81,15 @@ export function programsOf(command) {
   return names.length ? names.join(", ") : null;
 }
 
-/** The open actions in the local copy: approved, unsettled, and approved within the server's window. */
+/** The open actions in the local copy: approved, unsettled, and not past their end (or, from an older server, its window). */
 export function openActions(state, now = Date.now()) {
   const list = Array.isArray(state?.open) ? state.open : [];
   const hours = Number(state?.open_hours) || 24;
-  return list.filter((o) => o && typeof o.id === "string" && Date.parse(o.decided_at) >= now - hours * 3_600_000);
+  return list.filter((o) => {
+    if (!o || typeof o.id !== "string") return false;
+    const ends = Date.parse(o.expires_at);
+    return Number.isFinite(ends) ? ends >= now : Date.parse(o.decided_at) >= now - hours * 3_600_000;
+  });
 }
 
 /** A scope path as a pattern: `*` stays within a folder, `**` crosses folders, and a folder covers what is inside it. */

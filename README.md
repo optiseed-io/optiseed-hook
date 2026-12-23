@@ -54,8 +54,9 @@ network to let work through.
 | Anything, when the hook is not set up, has no copy yet, or cannot reach the server | Left to Claude Code's own permission prompts, as if the hook were not there |
 
 Scopes are paths relative to the repository: `*` stays within a folder, `**` crosses folders, and a folder covers
-what is inside it (`src/auth/**`, `package.json`). An approved action covers edits for 24 hours, while its pull request
-is open and before its outcome is recorded.
+what is inside it (`src/auth/**`, `package.json`). An approved action covers edits until it expires (24 hours, unless
+the person who approved it chose 4 hours, 3 days or 7 days), while its pull request is open, and until its outcome is
+recorded or a person withdraws it. A withdrawal reaches the hook within about a minute of the agent's next steps.
 
 Work starts in one of two ways: a person approves the plan, or, for ordinary code work in a repository where GitHub
 requires the Optiseed check, it starts at once and a person reviews the pull request. Either way the plan is then open,
