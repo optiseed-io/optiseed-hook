@@ -3,9 +3,9 @@
  * Optiseed hook for Claude Code. Open source (MIT): https://github.com/optiseed-io/optiseed-hook. One file, no
  * dependencies, Node 18 or later.
  *
- * Claude Code runs it before each file edit or command an agent makes (a PreToolUse hook). It decides on its own, from
- * a local copy of what Optiseed's server says, and waits on the network (two seconds at most) only
- * when that copy is over a minute old or would stop the work:
+ * Claude Code runs it before each file edit or command an agent makes (a PreToolUse hook), and after each command. It decides on its own, from
+ * a local copy of what Optiseed's server says, and waits on the network (two seconds at
+ * most) only when that copy is over a minute old or would stop the work:
  *
  *   - An edit inside the project that no approved action's scope covers is stopped, and the agent is told to propose
  *     it first (each action names the files or folders it may change).
@@ -22,7 +22,9 @@
  *     can make a read-only command run a program), except in the system's temporary folder and Claude Code's own notes
  *     (~/.claude/projects, ~/.claude/plans), where nothing runs by itself.
  *   - Once an action is approved, commands, and edits outside the project, are left to Claude Code's own permission
- *     prompts; what a command changed is checked against the scope when the work reaches GitHub.
+ *     prompts. After each command the hook compares the project's files with how they stood before it: any that no
+ *     approved action covers is named to the agent, which is told to put it back, and is kept on the action. It sees
+ *     what git sees, so not ignored files, nor anything outside the project; GitHub's check compares the files again.
  *   - A command that reviews a pull request (`gh pr review`, or a review written through GitHub's API) is always
  *     stopped, at every level: an agent runs under its person's GitHub login, and reviews are for people.
  *   - Work may start before a person has looked at it, and is reviewed before it merges. Until then a command that merges
@@ -41,7 +43,7 @@
  * To upgrade, in a folder already set up (the key is not needed again):
  *   curl -fsSL https://app.optiseed.io/optiseed-hook.mjs -o ~/.optiseed/hook.mjs && node ~/.optiseed/hook.mjs init
  */
-import { appendFileSync, chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { createHash } from "node:crypto";
@@ -53,6 +55,8 @@ export const MATCHER = "Edit|Write|MultiEdit|NotebookEdit|Bash|PowerShell|Read|G
 const EDIT_TOOLS = new Set(["Edit", "Write", "MultiEdit", "NotebookEdit"]);
 const COMMAND_TOOLS = new Set(["Bash", "PowerShell"]);
 const READ_TOOLS = new Set(["Read", "Glob", "Grep"]);
+const AFTER = ["PostToolUse", "PostToolUseFailure"];   // after a command that worked, and after one that failed: either can have changed files
+const AFTER_MATCHER = "Bash|PowerShell";
 const DEFAULT_SERVER = "https://app.optiseed.io";
 const HOME = process.env.OPTISEED_HOME || join(homedir(), ".optiseed");
 const SELF = fileURLToPath(import.meta.url);
@@ -744,13 +748,110 @@ async function sync() {
   }
 }
 
-async function preToolUse() {
+// ---------------------------------------------------------------------------------------------------------------------
+// After a command. A script can write anywhere, so what it will change cannot be told from its words. Git's view of the
+// project is noted before the command runs and compared after it: a file no open action covers is named to the agent,
+// which is told to put it back, and is kept on the action. Files git ignores, and those outside the project, are not seen.
+
+const git = (cwd, args, timeout) => {
+  const env = { ...process.env };
+  for (const k of ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"]) delete env[k];
+  const r = spawnSync("git", ["--no-optional-locks", "-c", "core.fsmonitor=false", ...args], { cwd, env, encoding: "utf8", timeout, maxBuffer: 8_000_000, stdio: ["ignore", "pipe", "ignore"] });
+  return r.error || r.status !== 0 ? null : r.stdout;
+};
+const MOST_HASHED = 300;
+/** What a file holds now, as a short mark: two marks differ when the file does. */
+function markOf(path, hash) {
+  try {
+    const s = lstatSync(path);
+    if (s.isSymbolicLink()) return `link:${readlinkSync(path)}`;
+    if (!s.isFile()) return "folder";
+    return hash && s.size <= 1_000_000 ? createHash("sha256").update(readFileSync(path)).digest("hex").slice(0, 24) : `${s.size}:${s.mtimeMs}`;
+  } catch { return "gone"; }
+}
+/** The project's unsaved changes, file by file, and the commits its branches are on. Null when git cannot say, quickly. */
+export function snapshot(projectDir) {
+  const root = git(projectDir, ["rev-parse", "--show-toplevel"], 400)?.replace(/\n$/, "");
+  const status = root && git(root, ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames"], 1200);
+  if (typeof status !== "string") return null;
+  const files = {};
+  status.split("\0").filter(Boolean).forEach((l, i) => { const p = l.slice(3); files[p] = markOf(join(root, p), i < MOST_HASHED); });
+  const heads = (git(root, ["for-each-ref", "--format=%(objectname)", "--count=500", "refs/heads"], 400) ?? "").split("\n").filter(Boolean);
+  const head = git(root, ["rev-parse", "--verify", "-q", "HEAD"], 400)?.trim() ?? null;
+  return { root, files, head, heads: [...new Set([...heads, ...(head ? [head] : [])])] };
+}
+/** The files a command changed or committed between two snapshots, each with how it stood before: clean, unsaved or new. */
+export function changedBetween(before, after) {
+  if (!before || !after || before.root !== after.root) return [];
+  const out = new Map();
+  for (const [p, mark] of Object.entries(after.files)) if (before.files[p] !== mark) out.set(p, p in before.files ? "unsaved" : "clean");
+  if (after.head && after.head !== before.head) {
+    // Only commits made here: not those pulled, nor those of a branch that was switched to.
+    const log = git(after.root, ["log", "--no-merges", "--name-only", "--no-renames", "--format=", "-z", "--max-count=50", after.head, "--not", ...before.heads, "--remotes"], 800) ?? "";
+    for (const p of log.split("\0").map((x) => x.replace(/^\n+/, "")).filter(Boolean)) out.set(p, "committed");
+  }
+  return [...out].map(([path, was]) => ({ path, was }));
+}
+/** Those no open action's scope covers, by their path in the project (the scope's paths), or OUTSIDE it. */
+export function strayedFrom(changed, open, root, projectDir) {
+  return changed.map(({ path, was }) => {
+    const rel = relative(projectDir, join(root, path));
+    return { path, was, target: rel === "" || rel.startsWith("..") || isAbsolute(rel) ? OUTSIDE : rel.split("\\").join("/") };
+  }).filter((f) => f.target === OUTSIDE || !open.some((o) => inScope(f.target, o.scope)));
+}
+const MOST_NAMED = 10;
+/** What the agent is told. A file that held unsaved work before the command is never to be restored from git: that work is somebody's. */
+export function strayedReason(strayed) {
+  const names = (was) => strayed.filter((f) => f.was === was).map((f) => JSON.stringify(f.path.slice(0, 150)));
+  const list = (n) => n.slice(0, MOST_NAMED).join(", ") + (n.length > MOST_NAMED ? ` and ${n.length - MOST_NAMED} more` : "");
+  const clean = names("clean"), unsaved = names("unsaved"), committed = names("committed");
+  return ["Optiseed: files changed while your command ran that no approved action covers. Before anything else, put back what your command did.",
+    clean.length ? `Changed or new: ${list(clean)}. Restore each from git, or delete it if your command created it.` : "",
+    unsaved.length ? `Already had unsaved changes before your command: ${list(unsaved)}. Do NOT restore these from git: that would lose somebody's work. Undo only what your command changed; if you cannot, stop and tell the person.` : "",
+    committed.length ? `Committed: ${list(committed)}. Take them out of your commit without losing unsaved work.` : "",
+    "If something else changed them, leave them and tell the person. If the work needs them, propose an action whose scope names them.",
+  ].filter(Boolean).join(" ");
+}
+/** Programs that cannot change the project once isReadOnly has passed the command. Test runners are not among them: a test can write anywhere. */
+const PLAIN = new Set("ls cat head tail grep rg egrep fgrep wc pwd echo cd git gh sort uniq cut find file stat which date tree diff printf true test sed jq du".split(" "));
+function onlyReads(command) {
+  const names = programsOf(command)?.split(", ") ?? [];
+  return names.length > 0 && names.length < 5 && names.every((n) => PLAIN.has(n));   // five is where programsOf stops counting
+}
+/** One command's snapshot, found again after it by its session and its words. */
+const beforeFile = (id, input) => join(HOME, `before-${id}-${createHash("sha256").update(`${input.session_id ?? ""}\0${input.tool_input?.command ?? ""}`).digest("hex").slice(0, 16)}.json`);
+const real = (p) => { try { return realpathSync(p); } catch { return resolve(p); } };
+
+function noteBefore(input, id, open, projectDir) {
+  try {
+    for (const f of readdirSync(HOME)) if (f.startsWith("before-") && ageOf(join(HOME, f)) > 86_400_000) rmSync(join(HOME, f), { force: true });   // a command that never ran
+    const seen = snapshot(projectDir);
+    if (seen) writePrivate(beforeFile(id, input), JSON.stringify({ ...seen, open: open.map((o) => ({ id: o.id, scope: o.scope })) }));
+  } catch { /* the GitHub check still compares the files */ }
+}
+
+function afterCommand(input, projectDir, setup, id) {
+  if (!COMMAND_TOOLS.has(String(input.tool_name ?? ""))) return;
+  const file = beforeFile(id, input), before = readJson(file);
+  if (!before) return;
+  rmSync(file, { force: true });
+  const strayed = strayedFrom(changedBetween(before, snapshot(projectDir)), before.open ?? [], before.root, real(projectDir));
+  if (!strayed.length) return;
+  const at = new Date().toISOString(), tool = String(input.tool_name), event = input.hook_event_name;
+  try { appendFileSync(queueFile(id), strayed.slice(0, 20).map((f) => JSON.stringify({ tool, target: f.target, decision: "strayed", at, action: before.open?.[0]?.id ?? null })).join("\n") + "\n", { mode: 0o600 }); } catch { /* reporting is best effort */ }
+  const reason = strayedReason(strayed);
+  process.stdout.write(JSON.stringify(event === "PostToolUse" ? { decision: "block", reason } : { hookSpecificOutput: { hookEventName: event, additionalContext: reason } }));
+  syncInBackground(setup);
+}
+
+async function onToolUse() {
   let input;
   try { input = JSON.parse(readFileSync(0, "utf8")); } catch { return; }
   const projectDir = process.env.CLAUDE_PROJECT_DIR || input.cwd || process.cwd();
   const setup = setupFor(projectDir);
   if (!setup) return;                                          // not set up for this project: stay out of the way
   const id = idOf(setup.key);
+  if (AFTER.includes(input.hook_event_name)) return afterCommand(input, projectDir, setup, id);
   let state = readJson(stateFile(id));
   const every = (Number(state?.refresh_seconds) || 60) * 1000;
   let stale = !state || Date.now() - (state.fetched_at || 0) >= every;
@@ -780,6 +881,7 @@ async function preToolUse() {
   if (!r) return;
   try { mkdirSync(HOME, { recursive: true, mode: 0o700 }); appendFileSync(queueFile(id), JSON.stringify(r.step) + "\n", { mode: 0o600 }); } catch { /* reporting is best effort */ }
   if (r.output) process.stdout.write(JSON.stringify(r.output));
+  if (command != null && !(readOnly && onlyReads(command)) && !r.output && openActions(state).length) noteBefore(input, id, openActions(state), projectDir);
   if (stale || ageOf(sentFile(id)) >= SEND_EVERY) syncInBackground(setup);   // steps wait at most ~10 seconds to be sent
 }
 
@@ -831,8 +933,10 @@ async function init(given, server) {
   const settingsPath = join(projectDir, ".claude", "settings.local.json");
   const settings = readJson(settingsPath) || {};
   settings.hooks ??= {};
-  settings.hooks.PreToolUse = (settings.hooks.PreToolUse ?? []).filter((g) => !(g.hooks ?? []).some(isOurs));
-  settings.hooks.PreToolUse.push({ matcher: MATCHER, hooks: [{ type: "command", command: `"${nodePath()}" "${installed}"`, timeout: 5 }] });
+  for (const [event, matcher] of [["PreToolUse", MATCHER], ...AFTER.map((e) => [e, AFTER_MATCHER])]) {
+    settings.hooks[event] = (settings.hooks[event] ?? []).filter((g) => !(g.hooks ?? []).some(isOurs));
+    settings.hooks[event].push({ matcher, hooks: [{ type: "command", command: `"${nodePath()}" "${installed}"`, timeout: 5 }] });
+  }
   mkdirSync(dirname(settingsPath), { recursive: true });
   writeFileSync(settingsPath, JSON.stringify(settings, null, 2) + "\n");
   const mcp = connectMcp(key, server, projectDir);
@@ -850,9 +954,12 @@ function remove() {
   if (existsSync(projectsFile())) writePrivate(projectsFile(), all);
   const settingsPath = join(projectDir, ".claude", "settings.local.json");
   const settings = readJson(settingsPath);
-  if (settings?.hooks?.PreToolUse) {
-    settings.hooks.PreToolUse = settings.hooks.PreToolUse.filter((g) => !(g.hooks ?? []).some(isOurs));
-    if (!settings.hooks.PreToolUse.length) delete settings.hooks.PreToolUse;
+  if (settings?.hooks) {
+    for (const event of ["PreToolUse", ...AFTER]) {
+      if (!Array.isArray(settings.hooks[event])) continue;
+      settings.hooks[event] = settings.hooks[event].filter((g) => !(g.hooks ?? []).some(isOurs));
+      if (!settings.hooks[event].length) delete settings.hooks[event];
+    }
     if (!Object.keys(settings.hooks).length) delete settings.hooks;
     writeFileSync(settingsPath, JSON.stringify(settings, null, 2) + "\n");
   }
@@ -863,6 +970,6 @@ function remove() {
 
 if (process.argv[1] && resolve(process.argv[1]) === resolve(SELF)) {
   const [cmd, a, b] = process.argv.slice(2);
-  const run = cmd === "init" ? init(a, b === "--server" ? process.argv[5] : undefined) : cmd === "remove" ? remove() : cmd === "--sync" ? sync() : preToolUse();
+  const run = cmd === "init" ? init(a, b === "--server" ? process.argv[5] : undefined) : cmd === "remove" ? remove() : cmd === "--sync" ? sync() : onToolUse();
   Promise.resolve(run).catch(() => {}).finally(() => { if (cmd !== "init") process.exitCode = 0; });
 }

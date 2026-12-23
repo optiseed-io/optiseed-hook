@@ -1,11 +1,11 @@
 import { describe, test } from "node:test";
 import assert from "node:assert/strict";
 import { homedir, tmpdir } from "node:os";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { createServer } from "node:http";
 import { fileURLToPath } from "node:url";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { connectMcp, mcpEntry, freeOutside, OUTSIDE_STOP_REASON, safeServer, COMMAND_PROTECTED_REASON, REVOKED_REASON, COMMAND_STOP_REASON, decideStep, isReadOnly, READ_PROTECTED_REASON, readsKeys, globToRegex, inScope, MATCHER, namesProtected, openActions, PROTECTED_REASON, programsOf, REVIEW_REASON, reviewsPullRequest, STOP_REASON, targetOf, readShell, commandReadsKeys, gitAt, MERGE_REASON, mergesWork } from "../optiseed-hook.mjs";
 
@@ -420,5 +420,96 @@ describe("an old copy of the approvals", () => {
   test("any other refusal or failure is not a revocation: the last copy stands", async () => {
     for (const [status, says] of [[401, { error: "no" }], [401, { revoked: "yes" }], [403, { revoked: true }], [503, { revoked: true }], [500, {}]])
       assert.equal((await call(edit("src/a.ts"), { age: 600, says, status })).did, "allow", `${status} ${JSON.stringify(says)}`);
+  });
+});
+
+// The real hook around real commands in a real repository: called before the command, the command run, called after it.
+describe("what a command changed", () => {
+  const KEY = "test-key", ID = createHash("sha256").update(KEY).digest("hex").slice(0, 16);
+  const env = { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@example.com", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@example.com", GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_SYSTEM: "/dev/null" };
+  delete env.NODE_TEST_CONTEXT;   // or a test runner started in here refuses to run
+  const sh = (cwd, c) => spawnSync("sh", ["-c", c], { cwd, env, encoding: "utf8" });
+  function repo() {
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), "repo-")));
+    sh(dir, "git init -q -b main && mkdir src docs && echo a > src/a.js && echo d > docs/d.md && echo r > README.md && echo 'out/' > .gitignore && git add -A && git commit -qm one");
+    return dir;
+  }
+  /** Run one command as the agent would. Returns what the hook said afterwards, and the steps it kept. */
+  function run(dir, command, { scope = ["src/**"], open = true, project = dir, then = () => {} } = {}) {
+    const home = mkdtempSync(join(tmpdir(), "hook-"));
+    const action = { ...login, scope, decided_at: new Date(Date.now() - 6e4).toISOString(), expires_at: new Date(Date.now() + 36e5).toISOString() };
+    writeFileSync(join(home, `state-${ID}.json`), JSON.stringify({ v: 1, refresh_seconds: 60, open: open ? [action] : [], fetched_at: Date.now() }));
+    writeFileSync(join(home, `sent-${ID}`), ""); writeFileSync(join(home, `sync-${ID}.lock`), "");
+    const hook = (o) => { const r = spawnSync(process.execPath, [HOOK], { encoding: "utf8", input: JSON.stringify({ session_id: "s", cwd: project, tool_name: "Bash", tool_input: { command }, ...o }), env: { ...env, OPTISEED_HOME: home, OPTISEED_KEY: KEY, OPTISEED_URL: "http://127.0.0.1:9", CLAUDE_PROJECT_DIR: project } }); assert.equal(r.stderr, ""); return r.stdout ? JSON.parse(r.stdout) : null; };
+    const before = hook({ hook_event_name: "PreToolUse" });
+    if (before) return { before, left: readdirSync(home).filter((f) => f.startsWith("before-")) };
+    const done = sh(project, command); then();
+    const event = done.status === 0 ? "PostToolUse" : "PostToolUseFailure", after = hook({ hook_event_name: event });
+    const steps = readFileSync(join(home, `queue-${ID}.jsonl`), "utf8").trim().split("\n").map((l) => JSON.parse(l)).filter((x) => x.decision === "strayed");
+    return { said: after?.reason ?? after?.hookSpecificOutput?.additionalContext ?? null, after, steps, left: readdirSync(home).filter((f) => f.startsWith("before-")) };
+  }
+
+  test("a change the action covers is let be", () => {
+    for (const c of ["echo b >> src/a.js", "echo n > src/new.js", "rm src/a.js", "echo x > out.tmp && rm out.tmp", "mkdir -p out && echo x > out/ignored.js", "echo b >> src/a.js && git add -A && git commit -qm two"]) {
+      const r = run(repo(), c); assert.deepEqual([r.said, r.steps, r.left], [null, [], []], c);
+    }
+  });
+  test("a file it does not cover is named to the agent and kept on the action: changed, new, or deleted", () => {
+    for (const [c, file] of [["echo b >> README.md", "README.md"], ["echo n > docs/new.md", "docs/new.md"], ["rm docs/d.md", "docs/d.md"], ["mv src/a.js docs/a.js", "docs/a.js"], ["echo s > 'docs/a b é.md'", "docs/a b é.md"]]) {
+      const r = run(repo(), c);
+      assert.equal(r.after.decision, "block", c); assert.ok(r.said.includes(JSON.stringify(file)), `${c}: ${r.said}`); assert.match(r.said, /Restore each from git/);
+      assert.deepEqual(r.steps.map((x) => [x.target, x.action, x.tool]), [[file, login.id, "Bash"]], c);
+    }
+  });
+  test("a command that failed is checked too, in the words that event allows", () => {
+    const r = run(repo(), "echo b >> README.md; exit 3");
+    assert.equal(r.after.hookSpecificOutput.hookEventName, "PostToolUseFailure"); assert.match(r.said, /README\.md/); assert.equal(r.after.decision, undefined);
+  });
+  test("a test that writes elsewhere is caught, though test runners count as reads", () => {
+    const dir = repo(); writeFileSync(join(dir, "src", "a.test.mjs"), 'import { appendFileSync } from "node:fs"; appendFileSync("README.md", "x");');
+    assert.match(run(dir, "node --test src/a.test.mjs").said ?? "", /README\.md/);
+  });
+  test("somebody's unsaved work is not blamed on the command, and never to be restored from git", () => {
+    const dir = repo(); writeFileSync(join(dir, "README.md"), "my own unsaved words\n");
+    assert.equal(run(dir, "echo b >> src/a.js").said, null);
+    const r = run(dir, "echo b >> README.md");
+    assert.match(r.said, /Already had unsaved changes[^.]*README\.md[^.]*\. Do NOT restore/); assert.doesNotMatch(r.said, /Restore each from git/);
+  });
+  test("putting it back is quiet", () => {
+    const dir = repo(); run(dir, "echo b >> README.md && echo n > docs/new.md");
+    assert.equal(run(dir, "git checkout -q -- README.md && rm docs/new.md").said, null); assert.equal(sh(dir, "git status --porcelain").stdout, "");
+  });
+  test("a commit is looked into; switching branch and pulling are not the agent's changes", () => {
+    const dir = repo();
+    assert.match(run(dir, "echo b >> README.md && git commit -qam sneaky").said, /Committed: "README\.md"/);
+    sh(dir, "git checkout -q -b other && echo o >> docs/d.md && git commit -qam other && git checkout -q main");
+    assert.equal(run(dir, "git checkout -q other").said, null);
+    const far = repo(), near = join(realpathSync(mkdtempSync(join(tmpdir(), "near-"))), "r"); execFileSync("git", ["clone", "-q", far, near], { env, stdio: "ignore" });
+    sh(far, "echo p >> README.md && git commit -qam pulled");
+    assert.equal(run(near, "git pull -q --ff-only").said, null); assert.match(readFileSync(join(near, "README.md"), "utf8"), /p/);
+  });
+  test("a project inside a larger repository uses its own paths; its neighbours are outside it", () => {
+    const dir = repo(), project = join(dir, "src"); mkdirSync(join(project, "lib"));
+    assert.equal(run(dir, "echo b > lib/x.js", { project, scope: ["lib/**"] }).said, null);
+    const r = run(dir, "echo b >> ../README.md", { project, scope: ["**"] }); assert.match(r.said, /README\.md/); assert.equal(r.steps[0].target, "(outside the project)");
+  });
+  test("with no action open the command is stopped before it runs, and nothing is noted", () => {
+    const r = run(repo(), "echo b >> README.md", { open: false }); assert.equal(r.before.hookSpecificOutput.permissionDecision, "deny"); assert.deepEqual(r.left, []);
+  });
+  test("outside a repository it stays out of the way", () => {
+    assert.equal(run(realpathSync(mkdtempSync(join(tmpdir(), "plain-"))), "echo b > README.md").said, null);
+  });
+  test("set up twice it is there once for each event, beside a person's own hooks; taken out, only theirs are left", async () => {
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), "init-"))), home = join(dir, "home"), bin = join(dir, "bin"); mkdirSync(bin); symlinkSync(process.execPath, join(bin, "node"));
+    const settings = join(dir, ".claude", "settings.local.json"), mine = { matcher: "Bash", hooks: [{ type: "command", command: "mine" }] };
+    mkdirSync(join(dir, ".claude")); writeFileSync(settings, JSON.stringify({ hooks: { PostToolUse: [mine] } }));
+    const server = createServer((_q, res) => res.end(JSON.stringify({ v: 1, agent: "Builder", open: [] }))); await new Promise((ok) => server.listen(0, "127.0.0.1", ok));
+    const go = (...a) => new Promise((ok) => { const p = spawn(process.execPath, [HOOK, ...a], { cwd: dir, env: { HOME: dir, PATH: bin, OPTISEED_HOME: home } }); p.stdout.resume(); p.stderr.resume(); p.on("close", ok); });
+    const url = `http://127.0.0.1:${server.address().port}`;
+    for (let i = 0; i < 2; i++) assert.equal(await go("init", "osa_live_test-only", "--server", url), 0);
+    const on = JSON.parse(readFileSync(settings, "utf8")).hooks;
+    assert.deepEqual([on.PreToolUse.length, on.PostToolUse.length, on.PostToolUseFailure.length], [1, 2, 1]); assert.equal(on.PostToolUse[1].matcher, "Bash|PowerShell");
+    await go("remove"); server.close();
+    assert.deepEqual(JSON.parse(readFileSync(settings, "utf8")).hooks, { PostToolUse: [mine] }); assert.ok(existsSync(join(home, "hook.mjs")));
   });
 });

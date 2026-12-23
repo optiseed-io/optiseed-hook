@@ -36,8 +36,8 @@ node ~/.optiseed/hook.mjs remove
 ## What it decides
 
 Claude Code runs the hook before each file edit (`Edit`, `Write`, `MultiEdit`, `NotebookEdit`), each command
-(`Bash`, `PowerShell`) and each read or search (`Read`, `Glob`, `Grep`). It decides on its own, from a local copy of the agent's open actions, and never waits on the
-network to let work through.
+(`Bash`, `PowerShell`) and each read or search (`Read`, `Glob`, `Grep`). It decides on its own, from a local copy of the agent's open actions, and waits on the
+network (two seconds at most) only when that copy is over a minute old or would stop the work.
 
 | What the agent tries | What happens |
 |---|---|
@@ -50,6 +50,7 @@ network to let work through.
 | A read, search or command that reaches the files holding agent keys (`~/.optiseed`, `~/.claude.json`), by name, through a wildcard, or by searching or copying a folder they are in (`grep -r … ~`) | Stopped: with another agent's key, an agent could act under that agent's record |
 | A command that could change files, while no action is approved | Stopped. Before approval only plainly read-only commands run: `ls`, `cat`, `grep`, `git status`, `diff` and `log`, `gh pr view` and `list`, the test runners, and the like, with options known to be harmless, no redirect to a file and no command inside a command. The command is judged as the shell will read it, with quotes, backslashes, `~` and `$HOME` resolved; anything the hook cannot be sure of, or longer than 10,000 characters, is stopped. Test runners and `git` run only on the project: pointed at a file outside it, or after a `cd` out of it, they are stopped too. Claude Code's own approval, auto mode included, is not Optiseed's |
 | An edit outside the project, while no action is approved | Stopped (a file such as `~/.gitconfig` or `~/.npmrc` can make a read-only command run a program), except in the system's temporary folder and Claude Code's own notes (`~/.claude/projects`, `~/.claude/plans`) |
+| A command that changed a file in the project no approved action covers | It has run, so it cannot be stopped: right after it, the agent is told which files, and to put them back, and it is kept on the action. A file that already had unsaved work is never to be restored from git; the agent is told so |
 | Any other command once an action is approved, an edit outside the project once one is, or any other read | Left to Claude Code's own permission prompts; reads are not reported |
 | Anything, when the hook is not set up, has no copy yet, or cannot reach the server | Left to Claude Code's own permission prompts, as if the hook were not there |
 
@@ -85,7 +86,9 @@ A report is what the agent did, never whether it worked: outcomes come only from
   not stopped before.
 - **A determined agent with a shell.** The command checks read the command's text. Before approval only plain reads run, so
   that is enough; once an action is approved, a script that builds a path can get past the key-files check, the
-  protected-files check, the review check or the merge check, and a command is not checked against the action's scope.
+  protected-files check, the review check or the merge check. What a command changed is compared with the action's
+  scope only after it ran, and only as git sees it: not ignored files, files outside the project, or what a command left
+  running in the background changes later. A person editing at the same moment can be mistaken for the command.
   The merge check does not see tools other than the shell. What holds a merge back for certain is making the Optiseed
   check required in GitHub's branch rules, for admins too. Two things catch the rest afterwards: Optiseed shows a hook
   that goes quiet, and its check on GitHub compares what a pull request changed with its action's scope.
